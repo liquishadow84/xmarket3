@@ -1,0 +1,8 @@
+# dependencies (install from bun.lock)
+node_modules/
+
+# local run artifacts
+*.log
+*.pid
+.env
+.DS_Store

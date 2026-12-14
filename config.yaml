@@ -151,6 +151,7 @@ instruments:
   - {id: EURUSD, unit: "USD", freq: rt, jump: 3, bbg: "EURUSD Curncy", bbg_mode: sub, verified: false}   # یورو/دلار
   - {id: BRENT, unit: "USD/bbl", freq: rt, jump: 10, bbg: "CO1 Comdty", bbg_mode: sub, verified: false}   # نفت برنت (ماه اول)
   - {id: UST10, unit: "%", freq: rt, jump: 15, bbg: "USGG10YR Index", bbg_mode: sub, verified: false}   # بازده خزانه ۱۰ساله آمریکا
+  - {id: US_FFR, unit: "%", freq: d, jump: 20}   # نرخ بهره مؤثر فدرال رزرو آمریکا (FRED DFF)
   - {id: EUA, unit: "EUR/t", freq: rt, jump: 12, bbg: "MO1 Comdty", bbg_mode: sub, verified: false}   # کربن اروپا EUA
   - {id: IRR_FREE, unit: "IRT", freq: d, jump: 12}   # دلار بازار آزاد
   - {id: IRR_CEX, unit: "IRT", freq: d, jump: 12}   # حواله مرکز مبادله
