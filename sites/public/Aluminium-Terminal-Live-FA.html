@@ -1819,7 +1819,33 @@ document.addEventListener('DOMContentLoaded', function () {
     if (document.activeElement !== $('kwInput')) $('kwInput').value = CFG.keywords;
   }
   function renderSrcLinks() {
-    const fixed = [['LME · آلومینیوم (قیمت و موجودی)', 'https://www.lme.com/metals/non-ferrous/lme-aluminium'], ['LME · راهنمای نمادهای Bloomberg/Refinitiv/CQG', 'https://www.lme.com/market-data/accessing-market-data/trading-symbols-guide'], ['Westmetall · جدول روزانهٔ Cash/3M/موجودی', 'https://www.westmetall.com/en/markdaten.php?action=table&field=LME_Al_cash'], ['SHFE · سایت انگلیسی', 'https://www.shfe.com.cn/eng/'], ['Frankfurter · نرخ مرجع ECB', 'https://frankfurter.dev/'], ['نوسان · وب‌سرویس نرخ ارز ایران', 'https://www.navasan.tech/en/api'], ['بورس کالای ایران', 'https://www.ime.co.ir/']];
+    const fixed = [
+      ['۱ · آلومینیوم · SMM (metal.com) — بروز، حجم بالا', 'https://www.metal.com/search?category=news&keyword=ALUMINIUM'],
+      ['۲ · آلومینیوم · ALCircle — بروز', 'https://www.alcircle.com/search?searchText=ALUMINIUM&type=News'],
+      ['۳ · آلومینیوم · Aluminium Today — تخصصی', 'https://aluminiumtoday.com/news'],
+      ['۴ · آلومینیوم · S&P Global — نسبتاً بروز', 'https://www.spglobal.com/energy/en/news-research/topics/aluminum-market-trends#q=aluminum&rows=20&pagenum=1&sort=es_unified_dt desc'],
+      ['۵ · آلومینیوم · Mysteel — فقط آلومینیوم', 'https://www.mysteel.net/top-news/all/'],
+      ['۶ · آلومینیوم · TradingView — هر ۲-۳ روز', 'https://www.tradingview.com/symbols/ALUMINUM/news/'],
+      ['۷ · آلومینیوم · CNBC — هر چند روز', 'https://www.cnbc.com/search/?query=aluminum&qsearchterm=aluminum'],
+      ['۸ · آلومینیوم · Fastmarkets — چشم‌انداز کامودیتی', 'https://www.fastmarkets.com/insights/category/commodity/aluminium/'],
+      ['۹ · آلومینیوم · Mining Weekly — جمع‌آوری از منابع مختلف', 'https://www.miningweekly.com/page/latest-news'],
+      ['۱ · آلومینا · SMM (metal.com) — فقط آلومینا', 'https://www.metal.com/search?keyword=ALUMINA&category=news'],
+      ['۲ · آلومینا · Aluminium Today — فقط آلومینا', 'https://aluminiumtoday.com/news'],
+      ['۳ · آلومینا · ALCircle — فقط آلومینا', 'https://www.alcircle.com/search?searchText=ALUMINA&type=News'],
+      ['۴ · آلومینا · Mysteel — فقط آلومینا (و بوکسیت اثرگذار)', 'https://www.mysteel.net/top-news/all/'],
+      ['۵ · آلومینا · S&P Global — فقط موارد مرتبط', 'https://www.spglobal.com/energy/en/news-research/topics/aluminum-market-trends#q=aluminum&rows=20&pagenum=1&sort=es_unified_dt desc'],
+      ['۶ · آلومینا · Mining Weekly — اگر بتوان تفکیک کرد', 'https://www.miningweekly.com/page/latest-news'],
+      ['مشترک · Investing — اخبار عمومی', 'https://in.investing.com/news/latest-news'],
+      ['مشترک · Trading Economics — اخبار عمومی', 'https://tradingeconomics.com/news'],
+      ['چینی · Mysteel موبایل — گزارش روزانه (روز قبل)', 'https://m.mysteel.com/zta/yanghualvjiage/'],
+      ['چینی · Sina — تحلیل روزانهٔ معاملات SMM', 'https://k.sina.cn/article_5953190046_162d6789e06703yx38.html'],
+      ['LME · آلومینیوم (قیمت و موجودی)', 'https://www.lme.com/metals/non-ferrous/lme-aluminium'],
+      ['Westmetall · جدول روزانهٔ Cash/3M/موجودی', 'https://www.westmetall.com/en/markdaten.php?action=table&field=LME_Al_cash'],
+      ['SHFE · سایت انگلیسی', 'https://www.shfe.com.cn/eng/'],
+      ['Frankfurter · نرخ مرجع ECB', 'https://frankfurter.dev/'],
+      ['نوسان · وب‌سرویس نرخ ارز ایران', 'https://www.navasan.tech/en/api'],
+      ['بورس کالای ایران', 'https://www.ime.co.ir/'],
+    ];
     let refs = ''; try { refs = Object.entries(R).map(([k, u]) => `<div class="sourceRow">[${H(k)}] <a href="${H(u)}" target="_blank" rel="noopener noreferrer">${H(new URL(u).hostname.replace(/^www\./, ''))}</a></div>`).join(''); } catch (e) { refs = ''; }
     $('srcLinks').innerHTML = fixed.map(([n, u]) => `<div class="sourceRow"><a href="${H(u)}" target="_blank" rel="noopener noreferrer">${H(n)}</a></div>`).join('') + `<details><summary>ارجاعات گزارش ۰۰۲</summary><div class="t-scroll short">${refs}</div></details>`;
   }
