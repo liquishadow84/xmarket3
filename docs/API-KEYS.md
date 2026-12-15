@@ -12,6 +12,7 @@
 | `ALX_NEWSAPI_KEY` | خبرهای آلومینیوم و آلومینا | https://newsapi.org/register | رایگان، ۱۰۰ درخواست در روز، فقط برای توسعه. |
 | `ALX_NAVASAN_KEY` | نرخ دلار بازار آزاد و حواله | https://t.me/navasan_contact_bot | رایگان، حدود ۱۲۰ درخواست در ماه. باید در ربات تلگرام ثبت‌نام کنید. |
 | `ALX_GATEWAY_TOKEN` | قفل داخلی درگاه برای داشبورد و REST | خودتان می‌سازید | یک رشتهٔ تصادفی طولانی. فروشنده ندارد. |
+| `ALX_JARVIS_KEY` | دستیار هوشمند، ترجمه و تحلیل خبر و تحلیل بازار (`/api/ai/chat` و `/api/ai/test`) | https://jarvisai.to | فقط Responses API با `stream: true`. مدل اصلی `gpt-6-astra` و در صورت خطای مدل، جایگزین `gpt-6.1-sol`. |
 
 ### نحوهٔ استفاده
 

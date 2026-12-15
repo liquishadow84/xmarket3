@@ -244,7 +244,7 @@ const FOCUS_JS = `
       const pts = (s.pts || []).filter(p => isFinite(+p[1]));
       const base = pts.length ? +pts[0][1] : 0;
       return {
-        label: s.label, unit: s.unit, color: s.color, pts: pts, base: base,
+        key: s.key || '', label: s.label, unit: s.unit, color: s.color, pts: pts, base: base,
         vals: pts.map(p => norm ? (base ? ((+p[1] / base) - 1) * 100 : 0) : +p[1]),
         rawLast: pts.length ? +pts[pts.length - 1][1] : null,
       };
@@ -292,6 +292,10 @@ const FOCUS_JS = `
       const end = xy[xy.length - 1], lastV = s.vals[s.vals.length - 1];
       g.push('<circle cx="' + end[0].toFixed(1) + '" cy="' + end[1].toFixed(1) + '" r="3.2" fill="' + s.color + '"></circle>');
       g.push('<text x="' + (end[0] + 7).toFixed(1) + '" y="' + (end[1] + 3.6).toFixed(1) + '" font-size="10.5" fill="' + s.color + '">' + (norm ? (lastV > 0 ? '+' : '') + lastV.toFixed(1) + '٪' : alxFmt(s.rawLast)) + '</text>');
+      for (let i = 0; i < xy.length; i++) {
+        const dt = String(s.pts[i][0]).slice(0, 10);
+        g.push('<circle class="alx-pt" data-pt-k="' + s.key + '" data-pt-d="' + dt + '" cx="' + xy[i][0].toFixed(1) + '" cy="' + xy[i][1].toFixed(1) + '" r="8" fill="transparent" style="cursor:pointer"><title>' + dt + ' · ' + alxFmt(+s.pts[i][1]) + ' ' + s.unit + '</title></circle>');
+      }
     }
     return '<svg viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="xMidYMid meet" role="img" aria-label="' + (opts.title || 'نمودار') + '">' + g.join('') + '</svg>';
   }
@@ -301,10 +305,10 @@ const FOCUS_JS = `
     const a = alxFind(ALXF.sel.key);
     if (!a) { c.innerHTML = '<div class="note" style="padding:10px 12px">این شاخص دیگر در داده‌ها نیست.</div>'; return; }
     const win = ALXF.sel.win === 7 ? 7 : 30;
-    const list = [{label: a.label, unit: a.unit, color: ALX_COLORS[0], pts: alxSeriesOf(a, win)}];
+    const list = [{key: a.key, label: a.label, unit: a.unit, color: ALX_COLORS[0], pts: alxSeriesOf(a, win)}];
     let b = null;
     if (ALXF.sel.cmp) { b = alxFind(ALXF.sel.cmp); if (b && b.key === a.key) b = null; }
-    if (b) list.push({label: b.label, unit: b.unit, color: ALX_COLORS[1], pts: alxSeriesOf(b, win)});
+    if (b) list.push({key: b.key, label: b.label, unit: b.unit, color: ALX_COLORS[1], pts: alxSeriesOf(b, win)});
     const cmp = list.length > 1;
     if (t) t.textContent = a.label + (cmp ? ' ⟩ مقایسه با ' + b.label : '');
     c.innerHTML = alxChart(list, {norm: cmp, title: a.label, h: 330});
@@ -321,9 +325,10 @@ const FOCUS_JS = `
         '<small>تغییر ' + win + ' روزه: <span class="' + cls + '">' + show + '</span></small>' +
         '<small>' + ((r && r.src) || '—') + '</small></div>';
     }).join('');
-    if (n) n.innerHTML = cmp
+    if (n) n.innerHTML = (cmp
       ? 'دو شاخص واحدهای مختلف دارند، پس هر سری به درصد تغییر از آغاز بازه تبدیل شده است تا روی یک نمودار دیده شود. خط‌چین، نقطهٔ صفر است.'
-      : 'محور افقی تاریخ و محور عمودی مقدار همان شاخص است. با انتخاب «مقایسه با» می‌توانید شاخص دومی را روی همین نمودار بیاورید.';
+      : 'محور افقی تاریخ و محور عمودی مقدار همان شاخص است. با انتخاب «مقایسه با» می‌توانید شاخص دومی را روی همین نمودار بیاورید.') +
+      ' روی هر نقطه از نمودار بزنید تا دستیار هوشمند آن را توضیح دهد.';
   }
   function alxCloseBig() {
     const m = document.getElementById('alxBig');
@@ -427,6 +432,7 @@ const dashboard = patchDashboard(readFileSync(`${ROOT}Aluminium-Terminal-Live-FA
 writeFileSync(`${ROOT}sites/public/index.html`, dashboard);
 writeFileSync(`${ROOT}sites/public/Aluminium-Terminal-Live-FA.html`, dashboard);
 copyFileSync(`${ROOT}public/live-graph.js`, `${ROOT}sites/public/live-graph.js`);
+copyFileSync(`${ROOT}public/ai-assistant.js`, `${ROOT}sites/public/ai-assistant.js`);
 copyFileSync(`${ROOT}node_modules/cytoscape/dist/cytoscape.min.js`, `${ROOT}sites/public/vendor/cytoscape.min.js`);
 
 const recharts = `${ROOT}public/recharts-metalcharts.js`;

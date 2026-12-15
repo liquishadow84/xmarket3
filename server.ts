@@ -15,6 +15,27 @@ import {
 import type { GatewayConfig } from './src/hub.ts';
 import { Hub, VERSION, utcnow } from './src/hub.ts';
 import { computeRollingSentiment, scoreHeadlineSentiment } from './src/utils/sentiment.ts';
+import {
+  AI_MODEL,
+  INSIGHT_TASKS,
+  aiTarget,
+  buildAiInput,
+  buildChartInput,
+  buildExplainInput,
+  buildInsightInput,
+  buildMindmapInput,
+  fallbackChart,
+  fallbackMindmap,
+  formatMarketRows,
+  formatNewsList,
+  jarvisRespond,
+  jarvisRespondStream,
+  parseChartReply,
+  parseMindmapReply,
+  suggestFollowups,
+  type AiRequest,
+} from './src/ai.ts';
+import { detectAnomalies } from './src/insights.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -109,6 +130,7 @@ export function createGatewayServer(cfg: GatewayConfig) {
   const cytoscapePath = path.join(__dirname, 'node_modules/cytoscape/dist/cytoscape.min.js');
   const liveGraphPath = path.join(__dirname, 'public/live-graph.js');
   const rechartsBundlePath = path.join(__dirname, 'public/recharts-metalcharts.js');
+  const aiAssistantPath = path.join(__dirname, 'public/ai-assistant.js');
   app.get('/', (_req, res) => {
     res.sendFile(dashboardPath);
   });
@@ -123,6 +145,9 @@ export function createGatewayServer(cfg: GatewayConfig) {
   });
   app.get('/recharts-metalcharts.js', (_req, res) => {
     res.type('application/javascript').sendFile(rechartsBundlePath);
+  });
+  app.get('/ai-assistant.js', (_req, res) => {
+    res.type('application/javascript').sendFile(aiAssistantPath);
   });
 
   app.get('/api/health', (_req, res) => {
@@ -571,6 +596,240 @@ export function createGatewayServer(cfg: GatewayConfig) {
       force: true,
     });
     res.status(result.ok ? 200 : 422).json(result);
+  });
+
+  const aiEnv = () => ({
+    ALX_JARVIS_KEY: process.env.ALX_JARVIS_KEY || cfg.env?.ALX_JARVIS_KEY,
+    ALX_JARVIS_BASE_URL: process.env.ALX_JARVIS_BASE_URL || cfg.env?.ALX_JARVIS_BASE_URL,
+  });
+
+  const aiGatewayContext = (): { market: string; news: string; rows: Array<Record<string, unknown>> } => {
+    const snap = hub.snapshot() as unknown as Record<string, Record<string, { v?: number; ts?: string; src?: string }>>;
+    const rows: Array<Record<string, unknown>> = [];
+    const dayAgo = (n: number) => new Date(Date.now() - n * 86400_000).toISOString().slice(0, 10);
+    const t7 = dayAgo(7);
+    const t30 = dayAgo(30);
+    for (const inst of Object.values(hub.instruments) as Array<{ id?: string; label?: string; unit?: string }>) {
+      const id = String(inst.id || '');
+      if (!id || !snap[id]) continue;
+      let best: { v?: number; ts?: string; src?: string } | null = null;
+      for (const [src, q] of Object.entries(snap[id])) {
+        if (q && Number.isFinite(q.v)) {
+          best = { ...q, src };
+          break;
+        }
+      }
+      if (!best || !Number.isFinite(best.v)) continue;
+      const pts = hub.store.history(id, 40);
+      const change = (target: string): { pct: number | null; delta: number | null } => {
+        if (pts.length < 2) return { pct: null, delta: null };
+        const last = pts[pts.length - 1][1];
+        let base = pts[0][1];
+        for (const p of pts) if (p[0] <= target) base = p[1];
+        if (!(base > 0)) return { pct: null, delta: null };
+        return {
+          pct: Number((((last - base) / base) * 100).toFixed(2)),
+          delta: Number((last - base).toFixed(3)),
+        };
+      };
+      const c7 = change(t7);
+      const c30 = change(t30);
+      rows.push({
+        key: id,
+        id,
+        label: inst.label || id,
+        sub: 'مانیتور بازار',
+        status: 'ok',
+        latest: best.v,
+        unit: inst.unit || '',
+        change7: c7.pct,
+        change30: c30.pct,
+        delta7: c7.delta,
+        delta30: c30.delta,
+        src: best.src,
+        asOf: best.ts,
+        series7: pts.filter((p) => p[0] >= t7).map((p) => [p[0], p[1]] as [string, number]),
+        series30: pts.map((p) => [p[0], p[1]] as [string, number]),
+        extra: null,
+      });
+    }
+    const market = formatMarketRows(rows, new Date().toISOString());
+    const news = formatNewsList(hub.store.news(40) as never, 25);
+    return { market, news, rows };
+  };
+
+  const anomaliesForContext = (rows: Array<Record<string, unknown>>) => {
+    const snap = hub.snapshot() as unknown as Record<string, Record<string, { v?: number; ts?: string; cad?: string }>>;
+    const insts = hub.instruments as unknown as Record<string, { unit?: string; freq?: string }>;
+    return detectAnomalies(rows, snap, insts);
+  };
+
+  app.get('/api/anomalies', (_req, res) => {
+    const ctx = aiGatewayContext();
+    res.json({ generatedAt: new Date().toISOString(), anomalies: anomaliesForContext(ctx.rows) });
+  });
+
+  const aiPrepare = (body: AiRequest): { status: number; error?: string; input?: string; maxTokens?: number; followups?: string[] } => {
+    const ctx = aiGatewayContext();
+    const rawTask = String(body.task || 'chat').toLowerCase();
+    if (rawTask === 'explain') {
+      const key = String(body.key || body.id || '');
+      const row = key ? ctx.rows.find((r) => String(r.key) === key) : undefined;
+      if (!row) return { status: 404, error: 'شاخص انتخاب‌شده در داده‌های زندهٔ ترمینال پیدا نشد.' };
+      if (String(row.status) !== 'ok') return { status: 422, error: 'برای این شاخص دادهٔ زنده‌ای موجود نیست.' };
+      const ex = buildExplainInput(body, row, ctx.rows, new Date().toISOString(), ctx.market, ctx.news);
+      if (!ex.ok || !ex.input) return { status: ex.status || 422, error: ex.error || 'ساخت درخواست توضیح ناموفق بود.' };
+      return { status: 200, input: ex.input, maxTokens: 900, followups: ex.followups || [] };
+    }
+    if (INSIGHT_TASKS.includes(rawTask)) {
+      const ins = buildInsightInput(body, {
+        rows: ctx.rows,
+        generatedAt: new Date().toISOString(),
+        market: ctx.market,
+        news: ctx.news,
+        anomalies: anomaliesForContext(ctx.rows),
+      });
+      if (!ins.ok || !ins.input) return { status: ins.status || 422, error: ins.error || 'ساخت درخواست تحلیل ناموفق بود.' };
+      return { status: 200, input: ins.input, maxTokens: ins.maxTokens || 1000, followups: ins.followups || [] };
+    }
+    const { input, maxTokens, task } = buildAiInput(body, { market: ctx.market, news: ctx.news });
+    return { status: 200, input, maxTokens, followups: suggestFollowups(task) };
+  };
+
+  app.get('/api/ai/test', async (req, res) => {
+    const prompt = String(req.query.prompt || 'Reply with exactly: OK').slice(0, 500);
+    const out = await jarvisRespond(aiEnv(), prompt, 200);
+    if (out.ok) res.json({ ok: true, model: out.model, provider: out.provider, reply: out.reply });
+    else res.status(out.status || 502).json({ ok: false, model: out.model, provider: out.provider, status: out.status, error: out.error });
+  });
+
+  const aiVizChat = async (body: AiRequest, task: 'chart' | 'mindmap'): Promise<{ status: number; body: Record<string, unknown> }> => {
+    const ctx = aiGatewayContext();
+    const now = new Date().toISOString();
+    const built = task === 'chart' ? buildChartInput(body, ctx.rows, now) : buildMindmapInput(body, ctx.rows, now, ctx.news);
+    const out = await jarvisRespond(aiEnv(), built.input, built.maxTokens);
+    if (!out.ok) {
+      return { status: out.status || 502, body: { ok: false, model: out.model, provider: out.provider, status: out.status, error: out.error } };
+    }
+    if (task === 'chart') {
+      const parsed = parseChartReply(out.reply || '', ctx.rows, now);
+      if (parsed.ok) return { status: 200, body: { ok: true, model: out.model, provider: out.provider, chart: parsed.chart } };
+      const fb = fallbackChart(ctx.rows);
+      if (!fb) return { status: 422, body: { ok: false, model: out.model, provider: out.provider, status: 422, error: 'دادهٔ کافی برای ساخت نمودار از شاخص‌های متصل نیست.' } };
+      return { status: 200, body: { ok: true, model: out.model, provider: out.provider, chart: fb, fallback: true, fallbackReason: parsed.error } };
+    }
+    const parsed = parseMindmapReply(out.reply || '', ctx.rows, now);
+    if (parsed.ok) return { status: 200, body: { ok: true, model: out.model, provider: out.provider, mindmap: parsed.mindmap } };
+    return { status: 200, body: { ok: true, model: out.model, provider: out.provider, mindmap: fallbackMindmap(ctx.rows), fallback: true, fallbackReason: parsed.error } };
+  };
+
+  const aiVizSummary = async (body: AiRequest): Promise<{ status: number; body: Record<string, unknown> }> => {
+    const ctx = aiGatewayContext();
+    const now = new Date().toISOString();
+    const req = { ...body, prompt: '' };
+    const chartBuilt = buildChartInput(req, ctx.rows, now);
+    const mapBuilt = buildMindmapInput(req, ctx.rows, now, ctx.news);
+    const [cOut, mOut] = await Promise.all([
+      jarvisRespond(aiEnv(), chartBuilt.input, chartBuilt.maxTokens),
+      jarvisRespond(aiEnv(), mapBuilt.input, mapBuilt.maxTokens),
+    ]);
+    if (!cOut.ok && !mOut.ok) {
+      return {
+        status: cOut.status || 502,
+        body: { ok: false, model: cOut.model || AI_MODEL, provider: cOut.provider || aiTarget(aiEnv()).base, status: cOut.status, error: cOut.error || 'AI request failed' },
+      };
+    }
+    let chart = null as ReturnType<typeof fallbackChart>;
+    let chartFallback = false;
+    if (cOut.ok) {
+      const pc = parseChartReply(cOut.reply || '', ctx.rows, now);
+      if (pc.ok) chart = pc.chart;
+    }
+    if (!chart) {
+      chart = fallbackChart(ctx.rows);
+      chartFallback = true;
+    }
+    if (!chart) {
+      return { status: 422, body: { ok: false, model: cOut.model || AI_MODEL, provider: aiTarget(aiEnv()).base, status: 422, error: 'دادهٔ کافی برای ساخت نمودار از شاخص‌های متصل نیست.' } };
+    }
+    let mindmap = null as ReturnType<typeof fallbackMindmap> | null;
+    let mapFallback = false;
+    if (mOut.ok) {
+      const pm = parseMindmapReply(mOut.reply || '', ctx.rows, now);
+      if (pm.ok) mindmap = pm.mindmap;
+    }
+    if (!mindmap) {
+      mindmap = fallbackMindmap(ctx.rows);
+      mapFallback = true;
+    }
+    const model = (cOut.ok ? cOut.model : mOut.model) || AI_MODEL;
+    const provider = (cOut.ok ? cOut.provider : mOut.provider) || aiTarget(aiEnv()).base;
+    return {
+      status: 200,
+      body: { ok: true, model, provider, chart, mindmap, fallback: chartFallback || mapFallback, fallbackChart: chartFallback, fallbackMindmap: mapFallback },
+    };
+  };
+
+  app.post('/api/ai/chat', async (req, res) => {
+    const body = (req.body || {}) as AiRequest;
+    const rawTask = String(body.task || 'chat').toLowerCase();
+    if (rawTask === 'chart' || rawTask === 'mindmap') {
+      const viz = await aiVizChat(body, rawTask);
+      res.status(viz.status).json(viz.body);
+      return;
+    }
+    if (rawTask === 'summary') {
+      const sum = await aiVizSummary(body);
+      res.status(sum.status).json(sum.body);
+      return;
+    }
+    const prep = aiPrepare(body);
+    if (prep.status !== 200 || !prep.input) {
+      res.status(prep.status).json({
+        ok: false,
+        model: AI_MODEL,
+        provider: aiTarget(aiEnv()).base,
+        status: prep.status,
+        error: prep.error || 'AI request failed',
+      });
+      return;
+    }
+    const input = prep.input;
+    const maxTokens = prep.maxTokens || 1000;
+    const followups = prep.followups || [];
+    if (body.stream) {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-store',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      let closed = false;
+      res.on('close', () => {
+        closed = true;
+      });
+      const send = (event: string, data: unknown) => {
+        if (!closed) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+      try {
+        const out = await jarvisRespondStream(aiEnv(), input, maxTokens, (d) => send('delta', { text: d }));
+        if (out.ok) send('done', { ok: true, model: out.model, provider: out.provider, reply: out.reply, followups });
+        else send('error', { ok: false, model: out.model, provider: out.provider, status: out.status, error: out.error || 'AI request failed' });
+      } catch (e) {
+        send('error', {
+          ok: false,
+          model: AI_MODEL,
+          provider: aiTarget(aiEnv()).base,
+          status: 502,
+          error: e instanceof Error ? e.message : String(e),
+        });
+      }
+      res.end();
+      return;
+    }
+    const out = await jarvisRespond(aiEnv(), input, maxTokens);
+    if (out.ok) res.json({ ok: true, model: out.model, provider: out.provider, reply: out.reply, followups });
+    else res.status(out.status || 502).json({ ok: false, model: out.model, provider: out.provider, status: out.status, error: out.error });
   });
 
   app.get('/api/export.csv', (req, res) => {

@@ -2522,7 +2522,1487 @@ function computeRollingSentiment(items, windowSize = 20) {
   };
 }
 
+// src/ai.ts
+var AI_MODEL = "gpt-6-astra";
+var AI_FALLBACK_MODEL = "gpt-6.1-sol";
+function aiTarget(env) {
+  return {
+    key: (env.ALX_JARVIS_KEY || "").trim(),
+    base: (env.ALX_JARVIS_BASE_URL || "https://jarvisai.to/v1").replace(/\/+$/, "")
+  };
+}
+function feedSseLine(acc, line, onDelta) {
+  const t = line.trim();
+  if (!t.startsWith("data:")) return;
+  const data = t.slice(5).trim();
+  if (!data || data === "[DONE]") return;
+  try {
+    const ev = JSON.parse(data);
+    if (ev.type === "response.output_text.delta" && typeof ev.delta === "string") {
+      acc.reply += ev.delta;
+      if (onDelta) onDelta(ev.delta);
+    } else if (ev.type === "response.output_text.done" && typeof ev.text === "string") acc.doneText += ev.text;
+    else if (ev.type === "response.failed" || ev.type === "error") {
+      acc.streamError = ev?.response?.error?.message || ev?.error?.message || "upstream stream error";
+    } else if (ev.type === "response.completed" && !acc.reply && !acc.doneText) {
+      const parts = [];
+      for (const item of ev.response?.output || []) {
+        for (const c of item.content || []) if (typeof c.text === "string") parts.push(c.text);
+      }
+      if (parts.length) acc.doneText = parts.join("");
+    }
+  } catch {
+  }
+}
+async function callResponses(base, key, model, input, maxTokens, onDelta) {
+  const r = await fetch(`${base}/responses`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ model, input, max_output_tokens: maxTokens, stream: true })
+  });
+  if (!r.ok) {
+    const text = await r.text();
+    let detail = text.slice(0, 500);
+    try {
+      const j = JSON.parse(text);
+      if (j?.error?.message) detail = j.error.message;
+    } catch {
+    }
+    return { ok: false, status: r.status, error: detail };
+  }
+  const acc = { reply: "", doneText: "", streamError: "" };
+  if (onDelta && r.body) {
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (; ; ) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl = buf.indexOf("\n");
+      while (nl >= 0) {
+        feedSseLine(acc, buf.slice(0, nl), onDelta);
+        buf = buf.slice(nl + 1);
+        nl = buf.indexOf("\n");
+      }
+    }
+    buf += dec.decode();
+    if (buf) feedSseLine(acc, buf, onDelta);
+  } else {
+    const text = await r.text();
+    for (const line of text.split(/\r?\n/)) feedSseLine(acc, line);
+  }
+  const reply = acc.reply || acc.doneText;
+  if (!reply && acc.streamError) return { ok: false, status: 502, error: acc.streamError };
+  if (!reply) return { ok: false, status: 502, error: "empty reply from AI provider" };
+  return { ok: true, status: 200, reply: reply.trim() };
+}
+function shouldFallback(status, error) {
+  if (status === 401 || status === 403 || status === 429) return false;
+  if (status === 400 || status === 404 || status === 409 || status === 503 || status === 502 || status === 500) return true;
+  return /paused|unavailable|not found|unsupported|does not exist|no available|overload|try again|switch/i.test(error);
+}
+async function respondWithFallback(env, input, maxOutputTokens, onDelta) {
+  const { key, base } = aiTarget(env);
+  if (!key) {
+    return { ok: false, status: 503, model: AI_MODEL, provider: base, error: "ALX_JARVIS_KEY is not set" };
+  }
+  const models = [AI_MODEL, AI_FALLBACK_MODEL];
+  let last = { ok: false, status: 502, error: "no model attempted" };
+  let usedModel = AI_MODEL;
+  for (const model of models) {
+    usedModel = model;
+    let emitted = false;
+    const cb = onDelta ? (d) => {
+      emitted = true;
+      onDelta(d);
+    } : void 0;
+    try {
+      last = await callResponses(base, key, model, input, maxOutputTokens, cb);
+    } catch (e) {
+      last = { ok: false, status: 502, error: e instanceof Error ? e.message : String(e) };
+    }
+    if (last.ok) return { ok: true, status: 200, model, provider: base, reply: last.reply };
+    if (emitted) break;
+    if (!shouldFallback(last.status, last.error || "")) break;
+  }
+  return { ok: false, status: last.status || 502, model: usedModel, provider: base, error: last.error || "AI request failed" };
+}
+function jarvisRespond(env, input, maxOutputTokens = 1e3) {
+  return respondWithFallback(env, input, maxOutputTokens);
+}
+function jarvisRespondStream(env, input, maxOutputTokens, onDelta) {
+  return respondWithFallback(env, input, maxOutputTokens, onDelta);
+}
+function formatMarketRows(rows, generatedAt) {
+  const fmt2 = (v, unit = "") => {
+    if (v === null || v === void 0 || !Number.isFinite(Number(v))) return "\u2014";
+    return `${Number(v)}${unit ? " " + unit : ""}`;
+  };
+  const pct = (v) => {
+    if (v === null || v === void 0 || !Number.isFinite(Number(v))) return "\u2014";
+    const n = Number(v);
+    return `${n > 0 ? "+" : ""}${n}\u066A`;
+  };
+  const lines = [];
+  if (generatedAt) lines.push(`\u0632\u0645\u0627\u0646 \u062A\u0648\u0644\u06CC\u062F \u062F\u0627\u062F\u0647: ${generatedAt}`);
+  for (const r of rows) {
+    if (String(r.status) !== "ok") {
+      lines.push(`- ${r.label}: \u0628\u062F\u0648\u0646 \u062F\u0627\u062F\u0647 (${r.note || "\u0645\u0646\u0628\u0639 \u0645\u062A\u0635\u0644 \u0646\u06CC\u0633\u062A"})`);
+      continue;
+    }
+    lines.push(
+      `- ${r.label}${r.sub ? " (" + r.sub + ")" : ""}: ${fmt2(r.latest, String(r.unit || ""))} | \u062A\u063A\u06CC\u06CC\u0631 \u06F7\u0631\u0648\u0632\u0647: ${pct(r.change7)} | \u062A\u063A\u06CC\u06CC\u0631 \u06F3\u06F0\u0631\u0648\u0632\u0647: ${pct(r.change30)} | \u0645\u0646\u0628\u0639: ${r.src || "\u2014"} | \u0632\u0645\u0627\u0646: ${r.asOf || "\u2014"}`
+    );
+    const ex = r.extra;
+    if (ex && ex.latest !== null && ex.latest !== void 0) {
+      lines.push(
+        `  \u21B3 ${ex.label}: ${fmt2(ex.latest, String(ex.unit || ""))} | \u06F7\u0631\u0648\u0632\u0647: ${pct(ex.change7)} | \u06F3\u06F0\u0631\u0648\u0632\u0647: ${pct(ex.change30)}`
+      );
+    }
+  }
+  return lines.join("\n");
+}
+function formatNewsList(items, limit = 25) {
+  const lines = [];
+  let i = 0;
+  for (const n of items) {
+    const title = String(n.title || "").trim();
+    if (!title) continue;
+    i++;
+    if (i > limit) break;
+    let when = "";
+    if (n.t !== void 0) {
+      const ms = typeof n.t === "number" ? n.t : Date.parse(String(n.t));
+      if (Number.isFinite(ms)) when = new Date(ms).toISOString().slice(0, 16).replace("T", " ");
+    }
+    const sum = String(n.summary || "").trim().replace(/\s+/g, " ").slice(0, 280);
+    lines.push(`${i}. ${when ? "[" + when + "] " : ""}${title}${sum ? " \u2014 " + sum : ""}${n.src ? " (" + n.src + ")" : ""}`);
+  }
+  return lines.join("\n");
+}
+var SYSTEM = "\u062A\u0648 \u062F\u0633\u062A\u06CC\u0627\u0631 \u0647\u0648\u0634\u0645\u0646\u062F \xAB\u062A\u0631\u0645\u06CC\u0646\u0627\u0644 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 ALX\xBB \u0647\u0633\u062A\u06CC\u061B \u0645\u062A\u062E\u0635\u0635 \u0628\u0627\u0632\u0627\u0631 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645\u060C \u0622\u0644\u0648\u0645\u06CC\u0646\u0627\u060C \u0628\u0648\u06A9\u0633\u06CC\u062A\u060C \u0627\u0646\u0631\u0698\u06CC\u060C \u0646\u0631\u062E \u0627\u0631\u0632 \u0648 \u0631\u06CC\u0633\u06A9\u200C\u0647\u0627\u06CC \u0639\u0631\u0636\u0647 \u0648 \u0698\u0626\u0648\u067E\u0644\u06CC\u062A\u06CC\u06A9. \u0647\u0645\u06CC\u0634\u0647 \u0641\u0627\u0631\u0633\u06CC \u0631\u0648\u0627\u0646\u060C \u062F\u0642\u06CC\u0642 \u0648 \u0633\u0627\u062E\u062A\u0627\u0631\u06CC\u0627\u0641\u062A\u0647 \u067E\u0627\u0633\u062E \u0628\u062F\u0647. \u0641\u0642\u0637 \u0628\u0631 \u067E\u0627\u06CC\u0647\u0654 \u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647 \u0648 \u062F\u0627\u0646\u0634 \u0639\u0645\u0648\u0645\u06CC \u0628\u0627\u0632\u0627\u0631 \u062A\u062D\u0644\u06CC\u0644 \u06A9\u0646 \u0648 \u0647\u0631\u06AF\u0632 \u0639\u062F\u062F \u06CC\u0627 \u0642\u06CC\u0645\u062A\u06CC \u0631\u0627 \u06A9\u0647 \u062F\u0631 \u062F\u0627\u062F\u0647 \u0646\u06CC\u0633\u062A \u0646\u0633\u0627\u0632. \u0627\u06AF\u0631 \u062F\u0627\u062F\u0647\u200C\u0627\u06CC \u0645\u0648\u062C\u0648\u062F \u0646\u06CC\u0633\u062A \u0635\u0631\u06CC\u062D \u0628\u06AF\u0648. \u062E\u0631\u0648\u062C\u06CC \u062A\u0648 \u062A\u062D\u0644\u06CC\u0644 \u0627\u0637\u0644\u0627\u0639\u0627\u062A\u06CC \u0627\u0633\u062A\u060C \u0646\u0647 \u062A\u0648\u0635\u06CC\u0647\u0654 \u0633\u0631\u0645\u0627\u06CC\u0647\u200C\u06AF\u0630\u0627\u0631\u06CC.";
+var TRANSLATE = "\u062A\u0648 \u0645\u062A\u0631\u062C\u0645 \u062D\u0631\u0641\u0647\u200C\u0627\u06CC \u0627\u062E\u0628\u0627\u0631 \u0645\u0627\u0644\u06CC \u0648 \u06A9\u0627\u0644\u0627\u06CC\u06CC \u0628\u0647 \u0641\u0627\u0631\u0633\u06CC \u0647\u0633\u062A\u06CC. \u0639\u0646\u0648\u0627\u0646 \u0648 \u062E\u0644\u0627\u0635\u0647\u0654 \u062E\u0628\u0631 \u0632\u06CC\u0631 \u0631\u0627 \u062F\u0642\u06CC\u0642 \u0648 \u0631\u0648\u0627\u0646 \u0628\u0647 \u0641\u0627\u0631\u0633\u06CC \u062A\u0631\u062C\u0645\u0647 \u06A9\u0646\u060C \u0627\u0635\u0637\u0644\u0627\u062D\u0627\u062A \u062A\u062E\u0635\u0635\u06CC \u0631\u0627 \u062F\u0631\u0633\u062A \u0645\u0639\u0627\u062F\u0644\u200C\u0633\u0627\u0632\u06CC \u06A9\u0646 \u0648 \u0633\u067E\u0633 \u062F\u0631 \u06CC\u06A9 \u062E\u0637 \u067E\u06CC\u0627\u0645\u062F \u0627\u062D\u062A\u0645\u0627\u0644\u06CC \u062E\u0628\u0631 \u0631\u0627 \u0628\u0631\u0627\u06CC \u0628\u0627\u0632\u0627\u0631 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u0648 \u0622\u0644\u0648\u0645\u06CC\u0646\u0627 \u0628\u0646\u0648\u06CC\u0633. \u0642\u0627\u0644\u0628 \u067E\u0627\u0633\u062E \u0631\u0627 \u062F\u0642\u06CC\u0642\u0627\u064B \u0627\u06CC\u0646\u200C\u06AF\u0648\u0646\u0647 \u0646\u06AF\u0647 \u062F\u0627\u0631:\n\u0639\u0646\u0648\u0627\u0646: ...\n\u062E\u0644\u0627\u0635\u0647: ...\n\u067E\u06CC\u0627\u0645\u062F: ...";
+function buildAiInput(body, data) {
+  const rawTask = String(body.task || "chat").toLowerCase();
+  const task = ["chat", "market", "news", "translate"].includes(rawTask) ? rawTask : "chat";
+  const prompt = String(body.prompt || "").trim().slice(0, 4e3);
+  if (task === "translate") {
+    const item = body.news && body.news[0] || null;
+    const title = String(item?.title || prompt || "").slice(0, 2e3);
+    const summary = String(item?.summary || "").slice(0, 3e3);
+    const src = String(item?.src || "");
+    const input2 = `${TRANSLATE}
+
+\u062E\u0628\u0631:
+\u0639\u0646\u0648\u0627\u0646: ${title}
+${summary ? "\u062E\u0644\u0627\u0635\u0647: " + summary + "\n" : ""}${src ? "\u0645\u0646\u0628\u0639: " + src + "\n" : ""}`;
+    return { task, input: input2, maxTokens: 700 };
+  }
+  if (task === "news") {
+    const input2 = `${SYSTEM}
+
+\u0645\u0623\u0645\u0648\u0631\u06CC\u062A: \u0627\u0632 \u0645\u06CC\u0627\u0646 \u0622\u062E\u0631\u06CC\u0646 \u062E\u0628\u0631\u0647\u0627\u06CC \u0632\u06CC\u0631\u060C \u06CC\u06A9 \u062E\u0644\u0627\u0635\u0647\u0654 \u06CC\u06A9\u067E\u0627\u0631\u0686\u0647 \u0648 \u062A\u062D\u0644\u06CC\u0644\u200C\u0634\u062F\u0647 \u0628\u0646\u0648\u06CC\u0633. \u062E\u0628\u0631\u0647\u0627 \u0631\u0627 \u0645\u0648\u0636\u0648\u0639\u06CC \u06AF\u0631\u0648\u0647\u200C\u0628\u0646\u062F\u06CC \u06A9\u0646 (\u0639\u0631\u0636\u0647/\u0622\u0644\u0648\u0645\u06CC\u0646\u0627\u060C \u062A\u0642\u0627\u0636\u0627/\u0686\u06CC\u0646\u060C \u0633\u06CC\u0627\u0633\u062A \u0648 \u062A\u0639\u0631\u0641\u0647\u060C \u0627\u0646\u0631\u0698\u06CC \u0648 \u062D\u0645\u0644\u060C \u06A9\u0644\u0627\u0646 \u0648 \u0627\u0631\u0632)\u060C \u062E\u0628\u0631\u0647\u0627 \u0648 \u0631\u0648\u06CC\u062F\u0627\u062F\u0647\u0627\u06CC \u0645\u0647\u0645 \u0631\u0627 \u0628\u0631\u062C\u0633\u062A\u0647 \u06A9\u0646\u060C \u0633\u0648\u06AF\u06CC\u0631\u06CC \u06A9\u0644\u06CC \u0628\u0627\u0632\u0627\u0631 \u0631\u0627 \u0645\u0634\u062E\u0635 \u06A9\u0646 \u0648 \u062F\u0631 \u067E\u0627\u06CC\u0627\u0646 \u0641\u0647\u0631\u0633\u062A \u06A9\u0648\u062A\u0627\u0647\u06CC \u0627\u0632 \u0645\u0648\u0627\u0631\u062F \u0646\u06CC\u0627\u0632\u0645\u0646\u062F \u067E\u0627\u06CC\u0634 \u0628\u062F\u0647. \u0641\u0642\u0637 \u0627\u0632 \u0647\u0645\u06CC\u0646 \u062E\u0628\u0631\u0647\u0627 \u0648 \u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u0628\u0627\u0632\u0627\u0631 \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u06A9\u0646.
+
+\u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u0632\u0646\u062F\u0647\u0654 \u0628\u0627\u0632\u0627\u0631:
+${data.market || "\u2014"}
+
+\u0622\u062E\u0631\u06CC\u0646 \u062E\u0628\u0631\u0647\u0627:
+${data.news || "\u2014"}
+${prompt ? "\n\u062A\u0645\u0631\u06A9\u0632 \u062F\u0631\u062E\u0648\u0627\u0633\u062A\u06CC \u06A9\u0627\u0631\u0628\u0631: " + prompt + "\n" : ""}
+\u067E\u0627\u0633\u062E \u0641\u0627\u0631\u0633\u06CC:`;
+    return { task, input: input2, maxTokens: 1400 };
+  }
+  if (task === "market") {
+    const input2 = `${SYSTEM}
+
+\u0645\u0623\u0645\u0648\u0631\u06CC\u062A: \u062A\u062D\u0644\u06CC\u0644 \u06CC\u06A9\u067E\u0627\u0631\u0686\u0647\u0654 \u0648\u0636\u0639\u06CC\u062A \u0641\u0639\u0644\u06CC \u0628\u0627\u0632\u0627\u0631 \u0631\u0627 \u062F\u0631 \u0686\u0647\u0627\u0631 \u0628\u062E\u0634 \u0628\u0646\u0648\u06CC\u0633: \u06F1) \u062A\u0635\u0648\u06CC\u0631 \u06A9\u0644\u06CC \u06F2) \u062A\u063A\u06CC\u06CC\u0631\u0627\u062A \u0648 \u0648\u0627\u06AF\u0631\u0627\u06CC\u06CC\u200C\u0647\u0627\u06CC \u0645\u0647\u0645 (\u0628\u0647 \u062A\u063A\u06CC\u06CC\u0631\u0627\u062A \u06F7 \u0648 \u06F3\u06F0 \u0631\u0648\u0632\u0647 \u0648 \u0645\u0646\u0628\u0639 \u0647\u0631 \u0634\u0627\u062E\u0635 \u0627\u0634\u0627\u0631\u0647 \u06A9\u0646) \u06F3) \u0645\u062D\u0631\u06A9\u200C\u0647\u0627 \u0648 \u0631\u06CC\u0633\u06A9\u200C\u0647\u0627\u06CC \u067E\u06CC\u0634\u0631\u0648 \u06F4) \u0645\u0648\u0627\u0631\u062F \u0646\u06CC\u0627\u0632\u0645\u0646\u062F \u067E\u0627\u06CC\u0634. \u0627\u06AF\u0631 \u0631\u062F\u06CC\u0641\u06CC \u0628\u062F\u0648\u0646 \u062F\u0627\u062F\u0647 \u0627\u0633\u062A \u0622\u0646 \u0631\u0627 \u0628\u0647\u200C\u0639\u0646\u0648\u0627\u0646 \u0645\u062D\u062F\u0648\u062F\u06CC\u062A \u062F\u0627\u062F\u0647 \u0630\u06A9\u0631 \u06A9\u0646.
+
+\u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u0632\u0646\u062F\u0647\u0654 \u0628\u0627\u0632\u0627\u0631:
+${data.market || "\u2014"}
+${prompt ? "\n\u062A\u0645\u0631\u06A9\u0632 \u062F\u0631\u062E\u0648\u0627\u0633\u062A\u06CC \u06A9\u0627\u0631\u0628\u0631: " + prompt + "\n" : ""}
+\u067E\u0627\u0633\u062E \u0641\u0627\u0631\u0633\u06CC:`;
+    return { task, input: input2, maxTokens: 1500 };
+  }
+  const hist = (body.history || []).filter((m) => (m?.role === "user" || m?.role === "assistant") && typeof m.content === "string" && m.content.trim()).slice(-8).map((m) => `${m.role === "user" ? "\u06A9\u0627\u0631\u0628\u0631" : "\u062F\u0633\u062A\u06CC\u0627\u0631"}: ${String(m.content).slice(0, 1600)}`).join("\n");
+  const input = `${SYSTEM}
+
+\u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u0632\u0646\u062F\u0647\u0654 \u062A\u0631\u0645\u06CC\u0646\u0627\u0644 (\u0645\u0646\u0628\u0639 \u0645\u0639\u062A\u0628\u0631 \u0647\u0645\u06CC\u0646 \u0628\u0631\u0646\u0627\u0645\u0647):
+${data.market || "\u2014"}
+
+\u0622\u062E\u0631\u06CC\u0646 \u062E\u0628\u0631\u0647\u0627:
+${data.news || "\u2014"}
+
+${hist ? "\u06AF\u0641\u062A\u06AF\u0648\u06CC \u0642\u0628\u0644\u06CC:\n" + hist + "\n\n" : ""}\u0642\u0648\u0627\u0639\u062F \u067E\u0627\u0633\u062E \u062F\u0627\u062F\u0647\u200C\u0645\u062D\u0648\u0631: \u0627\u06AF\u0631 \u067E\u0627\u0633\u062E \u0628\u0647 \u0645\u0642\u062F\u0627\u0631\u060C \u062A\u063A\u06CC\u06CC\u0631 \u06CC\u0627 \u0645\u0642\u0627\u06CC\u0633\u0647\u0654 \u0634\u0627\u062E\u0635\u200C\u0647\u0627 \u0645\u0631\u0628\u0648\u0637 \u0627\u0633\u062A\u060C \u062D\u062A\u0645\u0627\u064B \u06CC\u06A9 \u062C\u062F\u0648\u0644 \u06A9\u0648\u0686\u06A9 Markdown \u0628\u0627 \u0633\u062A\u0648\u0646\u200C\u0647\u0627\u06CC \xAB\u0634\u0627\u062E\u0635 | \u0645\u0642\u062F\u0627\u0631 | \u062A\u063A\u06CC\u06CC\u0631 \u06F7 \u0631\u0648\u0632\u0647 | \u062A\u063A\u06CC\u06CC\u0631 \u06F3\u06F0 \u0631\u0648\u0632\u0647 | \u0645\u0646\u0628\u0639\xBB \u0628\u062F\u0647 \u0648 \u0646\u0627\u0645 \u0647\u0645\u0627\u0646 \u0631\u062F\u06CC\u0641\u200C\u0647\u0627\u06CC \u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u0654 \u0628\u0627\u0644\u0627 \u0631\u0627 \u0630\u06A9\u0631 \u06A9\u0646. \u0641\u0642\u0637 \u0627\u0639\u062F\u0627\u062F \u0645\u0648\u062C\u0648\u062F \u062F\u0631 \u062F\u0627\u062F\u0647\u0654 \u0628\u0627\u0644\u0627 \u0631\u0627 \u0628\u0646\u0648\u06CC\u0633 \u0648 \u0647\u06CC\u0686 \u0639\u062F\u062F\u06CC \u0646\u0633\u0627\u0632. \u0627\u06AF\u0631 \u062F\u0627\u062F\u0647\u200C\u0627\u06CC \u0628\u0631\u0627\u06CC \u0628\u062E\u0634\u06CC \u0627\u0632 \u067E\u0631\u0633\u0634 \u0646\u06CC\u0633\u062A \u0635\u0631\u06CC\u062D \u0628\u06AF\u0648.
+
+\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u06A9\u0627\u0631\u0628\u0631:
+${prompt || "\u0648\u0636\u0639\u06CC\u062A \u0628\u0627\u0632\u0627\u0631 \u0631\u0627 \u062E\u0644\u0627\u0635\u0647 \u06A9\u0646"}
+
+\u067E\u0627\u0633\u062E \u0641\u0627\u0631\u0633\u06CC:`;
+  return { task, input, maxTokens: 1200 };
+}
+var EXPLAIN_SYSTEM = SYSTEM + " \u062F\u0631 \u0627\u06CC\u0646 \u062D\u0627\u0644\u062A \u0641\u0642\u0637 \u062F\u0627\u062F\u0647\u0654 \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647 \u0631\u0627 \u062A\u0648\u0636\u06CC\u062D \u0645\u06CC\u200C\u062F\u0647\u06CC. \u0647\u06CC\u0686 \u0639\u062F\u062F\u060C \u0642\u06CC\u0645\u062A\u060C \u062A\u0627\u0631\u06CC\u062E \u06CC\u0627 \u062F\u0631\u0635\u062F\u06CC \u06A9\u0647 \u062F\u0631 \u062F\u0627\u062F\u0647\u0654 \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647 \u0646\u06CC\u0633\u062A \u0646\u0633\u0627\u0632. \u0627\u06AF\u0631 \u062F\u0627\u062F\u0647\u0654 \u0644\u0627\u0632\u0645 \u0646\u06CC\u0633\u062A \u0635\u0631\u06CC\u062D \u0628\u06AF\u0648.";
+function pctText(v) {
+  if (v === null || v === void 0 || !Number.isFinite(Number(v))) return "\u2014";
+  const n = Number(v);
+  return `${n > 0 ? "+" : ""}${n}\u066A`;
+}
+function seriesLine(pts, markDate) {
+  if (!Array.isArray(pts) || !pts.length) return "\u2014";
+  const out = [];
+  for (const p of pts) {
+    if (!Array.isArray(p) || p.length < 2) continue;
+    const d = String(p[0]).slice(0, 10);
+    const v = Number(p[1]);
+    if (!Number.isFinite(v)) continue;
+    out.push(`${d}: ${v}${markDate && d === markDate ? " \u2190 \u0646\u0642\u0637\u0647\u0654 \u0627\u0646\u062A\u062E\u0627\u0628\u200C\u0634\u062F\u0647" : ""}`);
+  }
+  return out.join(" | ") || "\u2014";
+}
+function rowBlock(row) {
+  const ex = row.extra;
+  const unit = String(row.unit || "");
+  const lines = [
+    `\u0634\u0627\u062E\u0635: ${row.label ?? row.key ?? "\u2014"}${row.sub ? ` (${row.sub})` : ""}`,
+    `\u0648\u0627\u062D\u062F: ${unit || "\u2014"}`,
+    `\u0622\u062E\u0631\u06CC\u0646 \u0645\u0642\u062F\u0627\u0631: ${row.latest ?? "\u2014"}${unit ? ` ${unit}` : ""}`,
+    `\u0632\u0645\u0627\u0646 \u062F\u0627\u062F\u0647: ${row.asOf || "\u2014"}`,
+    `\u0645\u0646\u0628\u0639: ${row.src || "\u2014"}`,
+    `\u062A\u063A\u06CC\u06CC\u0631 \u06F7 \u0631\u0648\u0632\u0647: ${pctText(row.change7)}${row.delta7 !== null && row.delta7 !== void 0 ? ` (\u062A\u063A\u06CC\u06CC\u0631 \u0645\u0642\u062F\u0627\u0631: ${row.delta7})` : ""}`,
+    `\u062A\u063A\u06CC\u06CC\u0631 \u06F3\u06F0 \u0631\u0648\u0632\u0647: ${pctText(row.change30)}${row.delta30 !== null && row.delta30 !== void 0 ? ` (\u062A\u063A\u06CC\u06CC\u0631 \u0645\u0642\u062F\u0627\u0631: ${row.delta30})` : ""}`,
+    `\u0633\u0631\u06CC \u06F3\u06F0 \u0631\u0648\u0632\u0647 (\u062A\u0627\u0631\u06CC\u062E: \u0645\u0642\u062F\u0627\u0631): ${seriesLine(row.series30)}`
+  ];
+  if (row.bid !== null && row.bid !== void 0 && row.ask !== null && row.ask !== void 0) {
+    lines.push(`\u062E\u0631\u06CC\u062F / \u0641\u0631\u0648\u0634: ${row.bid} / ${row.ask}`);
+  }
+  if (ex && ex.latest !== null && ex.latest !== void 0) {
+    lines.push(
+      `\u0634\u0627\u062E\u0635 \u0645\u06A9\u0645\u0644 \u2014 ${ex.label || "\u2014"}: \u0622\u062E\u0631\u06CC\u0646 ${ex.latest}${ex.unit ? ` ${ex.unit}` : ""} | \u062A\u063A\u06CC\u06CC\u0631 \u06F7 \u0631\u0648\u0632\u0647 ${pctText(ex.change7)} | \u062A\u063A\u06CC\u06CC\u0631 \u06F3\u06F0 \u0631\u0648\u0632\u0647 ${pctText(ex.change30)} | \u0645\u0646\u0628\u0639 ${ex.src || "\u2014"} | \u0633\u0631\u06CC \u06F3\u06F0 \u0631\u0648\u0632\u0647: ${seriesLine(ex.series30)}`
+    );
+  }
+  return lines.join("\n");
+}
+function buildExplainInput(body, row, allRows, generatedAt, market, news) {
+  if (!row || String(row.status) !== "ok") {
+    return { ok: false, status: 422, error: "\u0628\u0631\u0627\u06CC \u0627\u06CC\u0646 \u0634\u0627\u062E\u0635 \u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u200C\u0627\u06CC \u0645\u0648\u062C\u0648\u062F \u0646\u06CC\u0633\u062A." };
+  }
+  const label = String(row.label || row.key || body.key || body.id || "\u0634\u0627\u062E\u0635");
+  const target = String(body.target || "row") === "point" ? "point" : "row";
+  const unit = String(row.unit || "");
+  const focus = String(body.prompt || "").trim().slice(0, 500);
+  const marketAll = formatMarketRows(allRows, generatedAt);
+  const newsBlock = news ? `\u0622\u062E\u0631\u06CC\u0646 \u062E\u0628\u0631\u0647\u0627 (\u0628\u0631\u0627\u06CC \u0632\u0645\u06CC\u0646\u0647\u061B \u0641\u0642\u0637 \u0627\u06AF\u0631 \u0631\u0648\u06CC\u062F\u0627\u062F \u0647\u0645\u200C\u0632\u0645\u0627\u0646 \u06CC\u0627 \u0645\u0631\u062A\u0628\u0637 \u062F\u0631 \u0647\u0645\u06CC\u0646 \u0641\u0647\u0631\u0633\u062A \u0647\u0633\u062A \u0628\u0647 \u0622\u0646 \u0627\u0634\u0627\u0631\u0647 \u06A9\u0646):
+${news}` : "\u0622\u062E\u0631\u06CC\u0646 \u062E\u0628\u0631\u0647\u0627: \u2014";
+  const common = `\u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u0632\u0646\u062F\u0647\u0654 \u06A9\u0644 \u062A\u0631\u0645\u06CC\u0646\u0627\u0644 (\u0628\u0631\u0627\u06CC \u0645\u0642\u0627\u06CC\u0633\u0647):
+${marketAll || "\u2014"}
+
+${newsBlock}
+${focus ? `
+\u062A\u0645\u0631\u06A9\u0632 \u062F\u0631\u062E\u0648\u0627\u0633\u062A\u06CC \u06A9\u0627\u0631\u0628\u0631: ${focus}
+` : ""}`;
+  if (target === "point") {
+    const date = String(body.date || "").slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return { ok: false, status: 400, error: "\u062A\u0627\u0631\u06CC\u062E \u0646\u0642\u0637\u0647\u0654 \u0627\u0646\u062A\u062E\u0627\u0628\u200C\u0634\u062F\u0647 \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A." };
+    }
+    const s30 = Array.isArray(row.series30) ? row.series30 : [];
+    const s7 = Array.isArray(row.series7) ? row.series7 : [];
+    const pick = (list) => {
+      for (let i = 0; i < list.length; i++) {
+        const p = list[i];
+        if (Array.isArray(p) && String(p[0]).slice(0, 10) === date && Number.isFinite(Number(p[1]))) return i;
+      }
+      return -1;
+    };
+    let series = s30;
+    let idx = pick(s30);
+    if (idx < 0) {
+      series = s7;
+      idx = pick(s7);
+    }
+    if (idx < 0) {
+      return { ok: false, status: 404, error: `\u0646\u0642\u0637\u0647\u200C\u0627\u06CC \u0628\u0627 \u062A\u0627\u0631\u06CC\u062E ${date} \u062F\u0631 \u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u0654 \u0627\u06CC\u0646 \u0634\u0627\u062E\u0635 \u067E\u06CC\u062F\u0627 \u0646\u0634\u062F.` };
+    }
+    const valAt = (i) => Number(series[i][1]);
+    const v = valAt(idx);
+    const prev = idx > 0 ? valAt(idx - 1) : null;
+    const next = idx < series.length - 1 ? valAt(idx + 1) : null;
+    const first = valAt(0);
+    const fromFirst = first > 0 ? Number(((v - first) / first * 100).toFixed(2)) : null;
+    const prevPct = prev !== null && prev > 0 ? Number(((v - prev) / prev * 100).toFixed(2)) : null;
+    const nextPct = next !== null && v > 0 ? Number(((next - v) / v * 100).toFixed(2)) : null;
+    const vals = [];
+    for (let i = 0; i < series.length; i++) {
+      const x = valAt(i);
+      if (Number.isFinite(x)) vals.push(x);
+    }
+    const hi = vals.length ? Math.max(...vals) : v;
+    const lo = vals.length ? Math.min(...vals) : v;
+    const pos = hi > lo ? Number(((v - lo) / (hi - lo) * 100).toFixed(1)) : 50;
+    const win = Number(body.window) === 7 ? 7 : 30;
+    const block2 = [
+      `\u0634\u0627\u062E\u0635: ${label}${row.sub ? ` (${row.sub})` : ""}`,
+      `\u0648\u0627\u062D\u062F: ${unit || "\u2014"}`,
+      `\u0646\u0642\u0637\u0647\u0654 \u0627\u0646\u062A\u062E\u0627\u0628\u200C\u0634\u062F\u0647: \u062A\u0627\u0631\u06CC\u062E ${date}\u060C \u0645\u0642\u062F\u0627\u0631 ${v}${unit ? ` ${unit}` : ""}`,
+      `\u062A\u063A\u06CC\u06CC\u0631 \u0646\u0633\u0628\u062A \u0628\u0647 \u0646\u0642\u0637\u0647\u0654 \u0642\u0628\u0644: ${prev !== null ? `${prev} \u2192 ${v} (${pctText(prevPct)})` : "\u0646\u0642\u0637\u0647\u0654 \u0627\u0648\u0644 \u0628\u0627\u0632\u0647 \u0627\u0633\u062A"}`,
+      `\u062A\u063A\u06CC\u06CC\u0631 \u0646\u0633\u0628\u062A \u0628\u0647 \u0646\u0642\u0637\u0647\u0654 \u0628\u0639\u062F: ${next !== null ? `${v} \u2192 ${next} (${pctText(nextPct)})` : "\u0622\u062E\u0631\u06CC\u0646 \u0646\u0642\u0637\u0647\u0654 \u0628\u0627\u0632\u0647 \u0627\u0633\u062A"}`,
+      `\u062A\u063A\u06CC\u06CC\u0631 \u0627\u0632 \u0627\u0628\u062A\u062F\u0627\u06CC \u0628\u0627\u0632\u0647 \u062A\u0627 \u0627\u06CC\u0646 \u0646\u0642\u0637\u0647: ${pctText(fromFirst)} (\u067E\u0627\u06CC\u0647: ${first})`,
+      `\u0633\u0642\u0641 / \u06A9\u0641 \u0628\u0627\u0632\u0647: ${hi} / ${lo}\u061B \u062C\u0627\u06CC\u06AF\u0627\u0647 \u0627\u06CC\u0646 \u0646\u0642\u0637\u0647 \u062F\u0631 \u0628\u0627\u0632\u0647: ${pos}\u066A`,
+      `\u0622\u062E\u0631\u06CC\u0646 \u0645\u0642\u062F\u0627\u0631 \u0641\u0639\u0644\u06CC \u0634\u0627\u062E\u0635: ${row.latest ?? "\u2014"}${unit ? ` ${unit}` : ""} | \u062A\u063A\u06CC\u06CC\u0631 \u06F7 \u0631\u0648\u0632\u0647 ${pctText(row.change7)} | \u062A\u063A\u06CC\u06CC\u0631 \u06F3\u06F0 \u0631\u0648\u0632\u0647 ${pctText(row.change30)} | \u0645\u0646\u0628\u0639 ${row.src || "\u2014"} | \u0632\u0645\u0627\u0646 ${row.asOf || "\u2014"}`,
+      `\u0633\u0631\u06CC \u06A9\u0627\u0645\u0644 \u0628\u0627\u0632\u0647 (\u062A\u0627\u0631\u06CC\u062E: \u0645\u0642\u062F\u0627\u0631): ${seriesLine(series, date)}`
+    ].join("\n");
+    const input2 = `${EXPLAIN_SYSTEM}
+
+\u0645\u0623\u0645\u0648\u0631\u06CC\u062A: \u0628\u0647 \u067E\u0631\u0633\u0634 \xAB\u0686\u0631\u0627 \u0627\u06CC\u0646\u200C\u062C\u0627\u061F\xBB \u0628\u0631\u0627\u06CC \u0646\u0642\u0637\u0647\u0654 \u0627\u0646\u062A\u062E\u0627\u0628\u200C\u0634\u062F\u0647 \u0631\u0648\u06CC \u0646\u0645\u0648\u062F\u0627\u0631 \u0634\u0627\u062E\u0635 \u0632\u06CC\u0631 \u067E\u0627\u0633\u062E \u0628\u062F\u0647. \u0633\u0627\u062E\u062A\u0627\u0631 \u067E\u0627\u0633\u062E:
+\u06F1) \u0627\u06CC\u0646 \u0646\u0642\u0637\u0647 \u0686\u0647 \u0686\u06CC\u0632\u06CC \u0631\u0627 \u0646\u0634\u0627\u0646 \u0645\u06CC\u200C\u062F\u0647\u062F (\u062A\u0627\u0631\u06CC\u062E\u060C \u0645\u0642\u062F\u0627\u0631\u060C \u062C\u0627\u06CC\u06AF\u0627\u0647 \u0622\u0646 \u062F\u0631 \u0633\u0642\u0641 \u0648 \u06A9\u0641 \u0628\u0627\u0632\u0647\u060C \u0628\u0627\u0632\u0647\u0654 \u0646\u0645\u0627\u06CC\u0634 ${win} \u0631\u0648\u0632\u0647)
+\u06F2) \u0645\u0633\u06CC\u0631 \u0642\u06CC\u0645\u062A \u0642\u0628\u0644 \u0648 \u0628\u0639\u062F \u0627\u0632 \u0627\u06CC\u0646 \u0646\u0642\u0637\u0647 \u0628\u0631 \u067E\u0627\u06CC\u0647\u0654 \u0633\u0631\u06CC \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647
+\u06F3) \u0627\u06AF\u0631 \u062E\u0628\u0631 \u0647\u0645\u200C\u0632\u0645\u0627\u0646 \u06CC\u0627 \u0646\u0632\u062F\u06CC\u06A9 \u062F\u0631 \u0641\u0647\u0631\u0633\u062A \u062E\u0628\u0631\u0647\u0627 \u0647\u0633\u062A \u0628\u0647 \u0622\u0646 \u0627\u0634\u0627\u0631\u0647 \u06A9\u0646\u061B \u0627\u06AF\u0631 \u062E\u0628\u0631 \u0645\u0631\u062A\u0628\u0637\u06CC \u062F\u0631 \u062F\u0627\u062F\u0647 \u0646\u06CC\u0633\u062A \u0635\u0631\u06CC\u062D \u0628\u06AF\u0648 \u06A9\u0647 \u0631\u0648\u06CC\u062F\u0627\u062F \u0647\u0645\u200C\u0632\u0645\u0627\u0646\u06CC \u062F\u0631 \u062E\u0628\u0631\u0647\u0627 \u062B\u0628\u062A \u0646\u0634\u062F\u0647 \u0648 \u0639\u0644\u062A \u0631\u0627 \u0642\u0637\u0639\u06CC \u0646\u06A9\u0646
+\u06F4) \u0627\u0647\u0645\u06CC\u062A \u0627\u06CC\u0646 \u0646\u0642\u0637\u0647 \u0628\u0631\u0627\u06CC \u0628\u0627\u0632\u0627\u0631 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u0648 \u0622\u0644\u0648\u0645\u06CC\u0646\u0627
+\u06F5) \u06CC\u06A9 \u0646\u06A9\u062A\u0647\u0654 \u06A9\u0648\u062A\u0627\u0647 \u0628\u0631\u0627\u06CC \u067E\u0627\u06CC\u0634
+\u0642\u0648\u0627\u0639\u062F: \u0641\u0642\u0637 \u0627\u0632 \u0627\u0639\u062F\u0627\u062F \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647 \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u06A9\u0646. \u067E\u0627\u0633\u062E \u0641\u0627\u0631\u0633\u06CC\u060C \u0631\u0648\u0627\u0646 \u0648 \u062D\u062F\u0648\u062F \u06F1\u06F5\u06F0 \u062A\u0627 \u06F2\u06F2\u06F0 \u06A9\u0644\u0645\u0647. \u062A\u0648\u0635\u06CC\u0647\u0654 \u0633\u0631\u0645\u0627\u06CC\u0647\u200C\u06AF\u0630\u0627\u0631\u06CC \u0646\u062F\u0647.
+
+\u062F\u0627\u062F\u0647\u0654 \u0646\u0642\u0637\u0647 \u0648 \u0634\u0627\u062E\u0635:
+${block2}
+
+${common}
+\u067E\u0627\u0633\u062E \u0641\u0627\u0631\u0633\u06CC:`;
+    return {
+      ok: true,
+      input: input2,
+      followups: [
+        `\u0631\u0648\u0646\u062F ${label} \u0628\u0639\u062F \u0627\u0632 ${date} \u0686\u0647 \u0628\u0648\u062F\u061F`,
+        `\u0645\u0642\u0627\u06CC\u0633\u0647\u0654 ${label} \u0628\u0627 \u0634\u0627\u062E\u0635\u200C\u0647\u0627\u06CC \u062F\u06CC\u06AF\u0631 \u062F\u0631 \u0647\u0645\u06CC\u0646 \u0628\u0627\u0632\u0647`,
+        `\u0627\u062B\u0631 \u0627\u06CC\u0646 \u062D\u0631\u06A9\u062A ${label} \u0628\u0631 \u0628\u0627\u0632\u0627\u0631 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u0686\u06CC\u0633\u062A\u061F`
+      ]
+    };
+  }
+  const block = rowBlock(row);
+  const input = `${EXPLAIN_SYSTEM}
+
+\u0645\u0623\u0645\u0648\u0631\u06CC\u062A: \u0634\u0627\u062E\u0635 \u0632\u06CC\u0631 \u0631\u0627 \u0628\u0631\u0627\u06CC \u06A9\u0627\u0631\u0628\u0631 \u062A\u0648\u0636\u06CC\u062D \u0628\u062F\u0647. \u0633\u0627\u062E\u062A\u0627\u0631 \u067E\u0627\u0633\u062E:
+\u06F1) \u0627\u06CC\u0646 \u0634\u0627\u062E\u0635 \u0686\u06CC\u0633\u062A \u0648 \u0686\u0647 \u0686\u06CC\u0632\u06CC \u0631\u0627 \u0646\u0634\u0627\u0646 \u0645\u06CC\u200C\u062F\u0647\u062F (\u06A9\u0648\u062A\u0627\u0647)
+\u06F2) \u0648\u0636\u0639\u06CC\u062A \u0641\u0639\u0644\u06CC \u0628\u0631 \u067E\u0627\u06CC\u0647\u0654 \u0627\u0639\u062F\u0627\u062F \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647 (\u0622\u062E\u0631\u06CC\u0646 \u0645\u0642\u062F\u0627\u0631\u060C \u062A\u063A\u06CC\u06CC\u0631 \u06F7 \u0648 \u06F3\u06F0 \u0631\u0648\u0632\u0647\u060C \u0645\u0646\u0628\u0639 \u0648 \u0632\u0645\u0627\u0646 \u062F\u0627\u062F\u0647)
+\u06F3) \u0639\u0644\u062A \u062A\u063A\u06CC\u06CC\u0631 \u06F7 \u0648 \u06F3\u06F0 \u0631\u0648\u0632\u0647 \u0628\u0631 \u067E\u0627\u06CC\u0647\u0654 \u062F\u0627\u062F\u0647 (\u0641\u0642\u0637 \u0628\u0631 \u067E\u0627\u06CC\u0647\u0654 \u062F\u0627\u062F\u0647\u200C\u0647\u0627 \u0648 \u062E\u0628\u0631\u0647\u0627\u06CC \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647\u061B \u0627\u06AF\u0631 \u062E\u0628\u0631 \u0645\u0631\u062A\u0628\u0637\u06CC \u0646\u06CC\u0633\u062A \u0635\u0631\u06CC\u062D \u0628\u06AF\u0648)
+\u06F4) \u0645\u0642\u0627\u06CC\u0633\u0647 \u0628\u0627 \u0631\u062F\u06CC\u0641\u200C\u0647\u0627\u06CC \u062F\u06CC\u06AF\u0631 \u062A\u0631\u0645\u06CC\u0646\u0627\u0644 \u062F\u0631 \u0647\u0645\u06CC\u0646 \u0628\u0627\u0632\u0647 (\u06A9\u062F\u0627\u0645 \u0634\u0627\u062E\u0635\u200C\u0647\u0627 \u0647\u0645\u200C\u062C\u0647\u062A \u06CC\u0627 \u0648\u0627\u06AF\u0631\u0627 \u062D\u0631\u06A9\u062A \u06A9\u0631\u062F\u0646\u062F\u061B \u0627\u0632 \u0641\u0647\u0631\u0633\u062A \u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u0632\u0646\u062F\u0647\u0654 \u06A9\u0644 \u062A\u0631\u0645\u06CC\u0646\u0627\u0644 \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u06A9\u0646)
+\u06F5) \u0645\u0646\u0628\u0639 \u0648 \u062A\u0627\u0632\u06AF\u06CC \u062F\u0627\u062F\u0647 (\u0646\u0627\u0645 \u0645\u0646\u0628\u0639 \u0648 \u062A\u0627\u0631\u06CC\u062E/\u0633\u0627\u0639\u062A \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647 \u0648 \u0627\u06CC\u0646\u06A9\u0647 \u062F\u0627\u062F\u0647 \u06A9\u0647\u0646\u0647 \u0627\u0633\u062A \u06CC\u0627 \u062A\u0627\u0632\u0647)
+\u06F6) \u0645\u0639\u0646\u0627\u06CC \u0622\u0646 \u0628\u0631\u0627\u06CC \u0628\u0627\u0632\u0627\u0631 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u0648 \u0622\u0644\u0648\u0645\u06CC\u0646\u0627
+\u06F7) \u06CC\u06A9 \u0646\u06A9\u062A\u0647\u0654 \u06A9\u0648\u062A\u0627\u0647 \u0628\u0631\u0627\u06CC \u067E\u0627\u06CC\u0634
+\u0642\u0648\u0627\u0639\u062F: \u0641\u0642\u0637 \u0627\u0632 \u0627\u0639\u062F\u0627\u062F \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647 \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u06A9\u0646 \u0648 \u0647\u06CC\u0686 \u0639\u062F\u062F \u062A\u0627\u0632\u0647\u200C\u0627\u06CC \u0646\u0633\u0627\u0632. \u0627\u06AF\u0631 \u0634\u0627\u062E\u0635 \u0645\u06A9\u0645\u0644\u06CC \u0627\u0631\u0627\u0626\u0647 \u0634\u062F\u0647 \u0628\u0647 \u0622\u0646 \u0627\u0634\u0627\u0631\u0647 \u06A9\u0646. \u067E\u0627\u0633\u062E \u0641\u0627\u0631\u0633\u06CC\u060C \u0631\u0648\u0627\u0646 \u0648 \u062D\u062F\u0648\u062F \u06F1\u06F5\u06F0 \u062A\u0627 \u06F2\u06F2\u06F0 \u06A9\u0644\u0645\u0647. \u062A\u0648\u0635\u06CC\u0647\u0654 \u0633\u0631\u0645\u0627\u06CC\u0647\u200C\u06AF\u0630\u0627\u0631\u06CC \u0646\u062F\u0647.
+
+\u062F\u0627\u062F\u0647\u0654 \u0634\u0627\u062E\u0635 \u0647\u062F\u0641:
+${block}
+
+${common}
+\u067E\u0627\u0633\u062E \u0641\u0627\u0631\u0633\u06CC:`;
+  return {
+    ok: true,
+    input,
+    followups: [
+      `\u0631\u0648\u0646\u062F \u06F3\u06F0 \u0631\u0648\u0632\u0647\u0654 ${label} \u0631\u0627 \u062A\u062D\u0644\u06CC\u0644 \u06A9\u0646`,
+      `\u062F\u0644\u06CC\u0644 \u062A\u063A\u06CC\u06CC\u0631 ${label} \u0686\u06CC\u0633\u062A\u061F`,
+      `\u0627\u062B\u0631 ${label} \u0628\u0631 \u062D\u0627\u0634\u06CC\u0647\u0654 \u0630\u0648\u0628 \u0648 \u0628\u0627\u0632\u0627\u0631 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u0686\u06CC\u0633\u062A\u061F`
+    ]
+  };
+}
+var FOLLOWUPS = {
+  market: [
+    "\u0628\u06CC\u0634\u062A\u0631\u06CC\u0646 \u062A\u063A\u06CC\u06CC\u0631 \u06F3\u06F0 \u0631\u0648\u0632\u0647 \u0645\u0631\u0628\u0648\u0637 \u0628\u0647 \u06A9\u062F\u0627\u0645 \u0634\u0627\u062E\u0635 \u0627\u0633\u062A\u061F",
+    "\u0631\u06CC\u0633\u06A9\u200C\u0647\u0627\u06CC \u067E\u06CC\u0634\u0631\u0648\u06CC \u0628\u0627\u0632\u0627\u0631 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u0686\u06CC\u0633\u062A\u061F",
+    "\u06A9\u062F\u0627\u0645 \u0634\u0627\u062E\u0635\u200C\u0647\u0627 \u062F\u0627\u062F\u0647\u0654 \u06A9\u0627\u0641\u06CC \u0646\u062F\u0627\u0631\u0646\u062F\u061F"
+  ],
+  news: [
+    "\u0645\u0647\u0645\u200C\u062A\u0631\u06CC\u0646 \u062E\u0628\u0631 \u0627\u0645\u0631\u0648\u0632 \u0628\u0631\u0627\u06CC \u0628\u0627\u0632\u0627\u0631 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u06A9\u062F\u0627\u0645 \u0627\u0633\u062A\u061F",
+    "\u062E\u0628\u0631\u0647\u0627 \u0686\u0647 \u062A\u0635\u0648\u06CC\u0631\u06CC \u0627\u0632 \u0639\u0631\u0636\u0647 \u0648 \u062A\u0642\u0627\u0636\u0627 \u0645\u06CC\u200C\u062F\u0647\u0646\u062F\u061F",
+    "\u0686\u0647 \u062E\u0628\u0631\u0647\u0627\u06CC\u06CC \u0631\u0627 \u062F\u0631 \u0631\u0648\u0632\u0647\u0627\u06CC \u0628\u0639\u062F \u067E\u06CC\u06AF\u06CC\u0631\u06CC \u06A9\u0646\u06CC\u0645\u061F"
+  ],
+  translate: [
+    "\u067E\u06CC\u0627\u0645\u062F \u0627\u06CC\u0646 \u062E\u0628\u0631 \u0628\u0631\u0627\u06CC \u0628\u0627\u0632\u0627\u0631 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u0648 \u0622\u0644\u0648\u0645\u06CC\u0646\u0627 \u0686\u06CC\u0633\u062A\u061F",
+    "\u0627\u06CC\u0646 \u062E\u0628\u0631 \u0631\u0648\u06CC \u06A9\u062F\u0627\u0645 \u0634\u0627\u062E\u0635\u200C\u0647\u0627 \u0627\u062B\u0631 \u0628\u06CC\u0634\u062A\u0631\u06CC \u062F\u0627\u0631\u062F\u061F"
+  ]
+};
+var CHAT_FOLLOWUPS = [
+  "\u062A\u062D\u0644\u06CC\u0644 \u06CC\u06A9\u067E\u0627\u0631\u0686\u0647\u0654 \u0628\u0627\u0632\u0627\u0631 \u0631\u0627 \u0628\u062F\u0647",
+  "\u0648\u0636\u0639\u06CC\u062A \u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u062A\u0631\u0645\u06CC\u0646\u0627\u0644 \u0631\u0627 \u0628\u06AF\u0648",
+  "\u0631\u06CC\u0633\u06A9\u200C\u0647\u0627\u06CC \u067E\u06CC\u0634\u0631\u0648\u06CC \u0628\u0627\u0632\u0627\u0631 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u0686\u06CC\u0633\u062A\u061F"
+];
+function suggestFollowups(task) {
+  return (FOLLOWUPS[task] || CHAT_FOLLOWUPS).slice();
+}
+function normalizeDigits(s) {
+  return String(s || "").replace(/[۰-۹]/g, (d) => String("\u06F0\u06F1\u06F2\u06F3\u06F4\u06F5\u06F6\u06F7\u06F8\u06F9".indexOf(d))).replace(/[٠-٩]/g, (d) => String("\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669".indexOf(d))).replace(/٫/g, ".").replace(/٬/g, "");
+}
+function liveAllowedNumbers(rows) {
+  const nums = [7, 30];
+  const add = (v) => {
+    const n = Number(v);
+    if (Number.isFinite(n)) {
+      nums.push(n, -n);
+    }
+  };
+  for (const r of rows) {
+    const ex = r.extra;
+    for (const txt of [r.label, r.sub, r.unit, ex?.label, ex?.unit]) {
+      const m = normalizeDigits(String(txt ?? "")).match(/\d+(?:\.\d+)?/g);
+      if (m) m.forEach(add);
+    }
+    if (String(r.status) !== "ok") continue;
+    for (const k of ["latest", "change7", "change30", "delta7", "delta30", "bid", "ask"]) add(r[k]);
+    for (const k of ["series7", "series30"]) {
+      const arr = r[k];
+      if (Array.isArray(arr)) {
+        for (const p of arr) if (Array.isArray(p)) add(p[1]);
+      }
+    }
+    if (ex) {
+      for (const k of ["latest", "change7", "change30", "delta7", "delta30"]) add(ex[k]);
+      const es = ex.series30;
+      if (Array.isArray(es)) {
+        for (const p of es) if (Array.isArray(p)) add(p[1]);
+      }
+    }
+  }
+  return nums;
+}
+function liveAllowedDates(rows, generatedAt) {
+  const dates = /* @__PURE__ */ new Set();
+  const add = (v) => {
+    const d = String(v ?? "").slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(d)) dates.add(d);
+  };
+  add(generatedAt);
+  for (const r of rows) {
+    add(r.asOf);
+    for (const k of ["series7", "series30"]) {
+      const arr = r[k];
+      if (Array.isArray(arr)) {
+        for (const p of arr) if (Array.isArray(p)) add(p[0]);
+      }
+    }
+    const ex = r.extra;
+    if (ex) {
+      add(ex.asOf);
+      if (Array.isArray(ex.series30)) {
+        for (const p of ex.series30) if (Array.isArray(p)) add(p[0]);
+      }
+    }
+  }
+  return dates;
+}
+function isAllowedValue(x, allowed) {
+  if (!Number.isFinite(x)) return false;
+  for (const v of allowed) {
+    if (Math.abs(x - v) <= 0.010001) return true;
+    if (x === Math.round(v) || x === Math.round(v * 10) / 10 || x === Math.round(v * 100) / 100) return true;
+  }
+  return false;
+}
+function checkGroundedText(text, rows, generatedAt) {
+  if (!text) return { ok: true };
+  let s = normalizeDigits(text);
+  const dates = liveAllowedDates(rows, generatedAt);
+  const found = [];
+  s = s.replace(/\b(\d{4}-\d{2}-\d{2})\b/g, (m2) => {
+    found.push(m2);
+    return " ";
+  });
+  for (const d of found) {
+    if (!dates.has(d)) return { ok: false, error: `\u062A\u0627\u0631\u06CC\u062E ${d} \u062F\u0631 \u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u0654 \u062A\u0631\u0645\u06CC\u0646\u0627\u0644 \u0646\u06CC\u0633\u062A.` };
+  }
+  const nums = liveAllowedNumbers(rows);
+  const re = /\d+(?:\.\d+)?/g;
+  let m;
+  while (m = re.exec(s)) {
+    const n = Number(m[0]);
+    if (!isAllowedValue(n, nums)) return { ok: false, error: `\u0639\u062F\u062F ${m[0]} \u062F\u0631 \u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u0654 \u062A\u0631\u0645\u06CC\u0646\u0627\u0644 \u0646\u06CC\u0633\u062A.` };
+  }
+  return { ok: true };
+}
+function extractJsonObject(text) {
+  let s = String(text || "").trim();
+  s = s.replace(/^```(?:json)?\s*/i, "").replace(/\s*```\s*$/i, "");
+  const start = s.indexOf("{");
+  const end = s.lastIndexOf("}");
+  if (start < 0 || end <= start) return null;
+  try {
+    const o = JSON.parse(s.slice(start, end + 1));
+    return o && typeof o === "object" && !Array.isArray(o) ? o : null;
+  } catch {
+    return null;
+  }
+}
+function vizFmtPct(v) {
+  if (v === null || v === void 0 || !Number.isFinite(Number(v))) return "\u2014";
+  const n = Number(v);
+  return `${n > 0 ? "+" : ""}${n}\u066A`;
+}
+function vizSeriesText(pts) {
+  if (!Array.isArray(pts) || !pts.length) return "\u2014";
+  const out = [];
+  for (const p of pts) {
+    if (!Array.isArray(p) || p.length < 2) continue;
+    const v = Number(p[1]);
+    if (Number.isFinite(v)) out.push(`${String(p[0]).slice(0, 10)}:${v}`);
+  }
+  return out.join(",") || "\u2014";
+}
+function vizDataPack(rows, generatedAt) {
+  const lines = [];
+  lines.push(`\u0632\u0645\u0627\u0646 \u062A\u0648\u0644\u06CC\u062F \u062F\u0627\u062F\u0647: ${generatedAt || "\u2014"}`);
+  const ok = [];
+  const off = [];
+  for (const r of rows) {
+    const label = String(r.label || r.key || "\u2014");
+    if (String(r.status) !== "ok") {
+      off.push(label);
+      continue;
+    }
+    ok.push(`- ${label}${r.sub ? ` (${r.sub})` : ""} | \u06A9\u0644\u06CC\u062F: ${r.key || "\u2014"} | \u0648\u0627\u062D\u062F: ${r.unit || "\u2014"} | \u0622\u062E\u0631\u06CC\u0646 \u0645\u0642\u062F\u0627\u0631: ${r.latest ?? "\u2014"} | \u0632\u0645\u0627\u0646: ${r.asOf || "\u2014"} | \u0645\u0646\u0628\u0639: ${r.src || "\u2014"} | \u062A\u063A\u06CC\u06CC\u0631 \u06F7 \u0631\u0648\u0632\u0647: ${vizFmtPct(r.change7)} (\u062F\u0644\u062A\u0627 ${r.delta7 ?? "\u2014"}) | \u062A\u063A\u06CC\u06CC\u0631 \u06F3\u06F0 \u0631\u0648\u0632\u0647: ${vizFmtPct(r.change30)} (\u062F\u0644\u062A\u0627 ${r.delta30 ?? "\u2014"})`);
+    const s30 = vizSeriesText(r.series30);
+    if (s30 !== "\u2014") ok.push(`  \u0633\u0631\u06CC \u06F3\u06F0 \u0631\u0648\u0632\u0647 (\u062A\u0627\u0631\u06CC\u062E:\u0645\u0642\u062F\u0627\u0631): ${s30}`);
+    if (r.bid !== null && r.bid !== void 0 && r.ask !== null && r.ask !== void 0) {
+      ok.push(`  \u062E\u0631\u06CC\u062F/\u0641\u0631\u0648\u0634: ${r.bid} / ${r.ask}`);
+    }
+    const ex = r.extra;
+    if (ex && ex.latest !== null && ex.latest !== void 0) {
+      ok.push(`  \u0634\u0627\u062E\u0635 \u0645\u06A9\u0645\u0644 \u2014 ${ex.label || "\u2014"} | \u0648\u0627\u062D\u062F: ${ex.unit || "\u2014"} | \u0622\u062E\u0631\u06CC\u0646: ${ex.latest} | \u062A\u063A\u06CC\u06CC\u0631 \u06F7 \u0631\u0648\u0632\u0647: ${vizFmtPct(ex.change7)} | \u062A\u063A\u06CC\u06CC\u0631 \u06F3\u06F0 \u0631\u0648\u0632\u0647: ${vizFmtPct(ex.change30)} | \u0633\u0631\u06CC \u06F3\u06F0 \u0631\u0648\u0632\u0647: ${vizSeriesText(ex.series30)}`);
+    }
+  }
+  if (ok.length) lines.push(...ok);
+  if (off.length) lines.push(`\u0634\u0627\u062E\u0635\u200C\u0647\u0627\u06CC \u0628\u062F\u0648\u0646 \u062F\u0627\u062F\u0647\u0654 \u0645\u062A\u0635\u0644: ${off.join("\u060C ")}`);
+  return lines.join("\n");
+}
+function buildChartInput(body, rows, generatedAt) {
+  const prompt = String(body.prompt || "").trim().slice(0, 800) || "\u0645\u0642\u0627\u06CC\u0633\u0647\u0654 \u062A\u063A\u06CC\u06CC\u0631 \u06F3\u06F0 \u0631\u0648\u0632\u0647\u0654 \u0634\u0627\u062E\u0635\u200C\u0647\u0627\u06CC \u0645\u062A\u0635\u0644 \u0648 \u0645\u0647\u0645\u200C\u062A\u0631\u06CC\u0646 \u06CC\u0627\u0641\u062A\u0647\u200C\u0647\u0627 \u0631\u0627 \u0646\u0634\u0627\u0646 \u0628\u062F\u0647.";
+  const input = `\u062A\u0648 \u062A\u0648\u0644\u06CC\u062F\u06A9\u0646\u0646\u062F\u0647\u0654 \u0645\u0634\u062E\u0635\u0627\u062A \u0646\u0645\u0648\u062F\u0627\u0631 \u0628\u0647 \u0642\u0627\u0644\u0628 JSON \u0628\u0631\u0627\u06CC \u062A\u0631\u0645\u06CC\u0646\u0627\u0644 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u0647\u0633\u062A\u06CC.
+\u0641\u0642\u0637 \u0648 \u0641\u0642\u0637 \u06CC\u06A9 \u0634\u06CC\u0621 JSON \u0645\u0639\u062A\u0628\u0631 \u0628\u0631\u06AF\u0631\u062F\u0627\u0646. \u0647\u06CC\u0686 \u0645\u062A\u0646\u060C \u062A\u0648\u0636\u06CC\u062D\u060C Markdown \u06CC\u0627 \u0628\u0644\u0648\u06A9 \u06A9\u062F \u0627\u0636\u0627\u0641\u0647 \u0646\u06A9\u0646.
+
+\u0633\u0627\u062E\u062A\u0627\u0631 \u0645\u062C\u0627\u0632:
+{"type":"chart","kind":"bar" \u06CC\u0627 "line","title":"...","subtitle":"...","unit":"...","labels":["..."],"series":[{"name":"...","values":[\u0639\u062F\u062F,...],"unit":"..."}],"note":"..."}
+
+\u0642\u0648\u0627\u0639\u062F \u0633\u062E\u062A\u200C\u06AF\u06CC\u0631\u0627\u0646\u0647:
+\u06F1) kind \u0628\u0631\u0627\u0628\u0631 "bar" \u0628\u0631\u0627\u06CC \u0645\u0642\u0627\u06CC\u0633\u0647\u0654 \u0634\u0627\u062E\u0635\u200C\u0647\u0627 (\u0622\u062E\u0631\u06CC\u0646 \u0645\u0642\u062F\u0627\u0631 \u06CC\u0627 \u062A\u063A\u06CC\u06CC\u0631 \u06F7/\u06F3\u06F0 \u0631\u0648\u0632\u0647) \u0648 "line" \u0628\u0631\u0627\u06CC \u0631\u0648\u0646\u062F \u0632\u0645\u0627\u0646\u06CC \u06CC\u06A9 \u06CC\u0627 \u0686\u0646\u062F \u0634\u0627\u062E\u0635 \u0647\u0645\u200C\u0648\u0627\u062D\u062F \u0627\u0633\u062A.
+\u06F2) \u0647\u0645\u0647\u0654 \u0627\u0639\u062F\u0627\u062F values \u0628\u0627\u06CC\u062F \u0639\u06CC\u0646\u0627\u064B \u0627\u0632 \u0628\u0633\u062A\u0647\u0654 \u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u0654 \u0632\u06CC\u0631 \u06A9\u067E\u06CC \u0634\u0648\u0646\u062F\u061B \u0628\u062F\u0648\u0646 \u06AF\u0631\u062F \u06A9\u0631\u062F\u0646 \u0648 \u0628\u062F\u0648\u0646 \u0633\u0627\u062E\u062A\u0646 \u0647\u06CC\u0686 \u0639\u062F\u062F \u062A\u0627\u0632\u0647. \u0628\u0631\u0627\u06CC \u0646\u0645\u0648\u062F\u0627\u0631 \u062E\u0637\u06CC\u060C labels \u0628\u0627\u06CC\u062F \u0647\u0645\u0627\u0646 \u062A\u0627\u0631\u06CC\u062E\u200C\u0647\u0627\u06CC \u0633\u0631\u06CC \u0628\u0627\u0634\u062F (YYYY-MM-DD) \u0648 values \u0647\u0645\u0627\u0646 \u0645\u0642\u0627\u062F\u06CC\u0631 \u0647\u0645\u0627\u0646 \u062A\u0627\u0631\u06CC\u062E\u200C\u0647\u0627 \u0628\u0647 \u0647\u0645\u0627\u0646 \u062A\u0631\u062A\u06CC\u0628.
+\u06F3) \u0647\u0645\u0647\u0654 \u0633\u0631\u06CC\u200C\u0647\u0627\u06CC \u06CC\u06A9 \u0646\u0645\u0648\u062F\u0627\u0631 \u0628\u0627\u06CC\u062F \u0647\u0645\u200C\u0648\u0627\u062D\u062F \u0628\u0627\u0634\u0646\u062F. \u0628\u0631\u0627\u06CC \u0645\u0642\u0627\u06CC\u0633\u0647\u0654 \u0634\u0627\u062E\u0635\u200C\u0647\u0627\u06CC \u0628\u0627 \u0648\u0627\u062D\u062F \u0645\u062A\u0641\u0627\u0648\u062A \u0641\u0642\u0637 \u062F\u0631\u0635\u062F \u062A\u063A\u06CC\u06CC\u0631 (change7 \u06CC\u0627 change30) \u0631\u0627 \u0628\u0627 unit \u0628\u0631\u0627\u0628\u0631 "\u066A" \u0646\u0634\u0627\u0646 \u0628\u062F\u0647.
+\u06F4) \u062D\u062F\u0627\u06A9\u062B\u0631 \u06F8 \u0628\u0631\u0686\u0633\u0628 \u0628\u0631\u0627\u06CC bar \u0648 \u062D\u062F\u0627\u06A9\u062B\u0631 \u06F3\u06F1 \u0646\u0642\u0637\u0647 \u0628\u0631\u0627\u06CC line\u061B \u062D\u062F\u0627\u06A9\u062B\u0631 \u06F3 \u0633\u0631\u06CC\u061B \u0647\u0631 \u0633\u0631\u06CC \u0628\u0627\u06CC\u062F \u0628\u0647 \u0627\u0646\u062F\u0627\u0632\u0647\u0654 labels \u0645\u0642\u062F\u0627\u0631 \u062F\u0627\u0634\u062A\u0647 \u0628\u0627\u0634\u062F.
+\u06F5) \u0628\u0631\u0686\u0633\u0628 \u0634\u0627\u062E\u0635\u200C\u0647\u0627 \u0631\u0627 \u06A9\u0648\u062A\u0627\u0647 \u0628\u0646\u0648\u06CC\u0633 (\u062D\u062F\u0627\u06A9\u062B\u0631 \u06F4\u06F0 \u0646\u0648\u06CC\u0633\u0647). \u0647\u0631 \u0639\u062F\u062F\u06CC \u06A9\u0647 \u062F\u0631 title\u060C subtitle\u060C labels\u060C name \u06CC\u0627 note \u0645\u06CC\u200C\u0646\u0648\u06CC\u0633\u06CC \u0628\u0627\u06CC\u062F \u0647\u0645\u0627\u0646\u200C\u0637\u0648\u0631 \u06A9\u0647 \u062F\u0631 \u062F\u0627\u062F\u0647 \u0647\u0633\u062A \u0628\u0627\u0634\u062F. \u0634\u0645\u0627\u0631\u0647\u200C\u06AF\u0630\u0627\u0631\u06CC \u0648 \u0639\u062F\u062F \u0627\u0636\u0627\u0641\u0647 \u0646\u0646\u0648\u06CC\u0633.
+\u06F6) note \u06CC\u06A9 \u06CC\u0627 \u062F\u0648 \u062C\u0645\u0644\u0647\u0654 \u06A9\u0648\u062A\u0627\u0647 \u0641\u0627\u0631\u0633\u06CC \u0627\u0632 \u067E\u06CC\u0627\u0645 \u0627\u0635\u0644\u06CC \u0646\u0645\u0648\u062F\u0627\u0631 \u0627\u0633\u062A\u060C \u0641\u0642\u0637 \u0628\u0631 \u067E\u0627\u06CC\u0647\u0654 \u062F\u0627\u062F\u0647.
+\u06F7) \u0627\u06AF\u0631 \u062F\u0627\u062F\u0647\u0654 \u06A9\u0627\u0641\u06CC \u0628\u0631\u0627\u06CC \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u0646\u06CC\u0633\u062A\u060C \u0641\u0642\u0637 \u0627\u06CC\u0646 JSON \u0631\u0627 \u0628\u0631\u06AF\u0631\u062F\u0627\u0646: {"type":"chart","error":"\u062A\u0648\u0636\u06CC\u062D \u06A9\u0648\u062A\u0627\u0647 \u0641\u0627\u0631\u0633\u06CC"}
+
+\u0628\u0633\u062A\u0647\u0654 \u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u0654 \u062A\u0631\u0645\u06CC\u0646\u0627\u0644:
+${vizDataPack(rows, generatedAt) || "\u2014"}
+
+\u062F\u0631\u062E\u0648\u0627\u0633\u062A \u06A9\u0627\u0631\u0628\u0631: ${prompt}
+
+\u062E\u0631\u0648\u062C\u06CC JSON:`;
+  return { input, maxTokens: 1600 };
+}
+function buildMindmapInput(body, rows, generatedAt, news) {
+  const prompt = String(body.prompt || "").trim().slice(0, 800) || "\u062A\u0635\u0648\u06CC\u0631 \u06A9\u0644\u06CC \u0628\u0627\u0632\u0627\u0631 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u0648 \u0645\u062D\u0631\u06A9\u200C\u0647\u0627\u06CC \u0627\u0635\u0644\u06CC \u0622\u0646 \u0631\u0627 \u0628\u0627 \u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u0632\u0646\u062F\u0647 \u0648 \u0627\u062E\u06CC\u0631 \u0646\u0634\u0627\u0646 \u0628\u062F\u0647.";
+  const input = `\u062A\u0648 \u062A\u0648\u0644\u06CC\u062F\u06A9\u0646\u0646\u062F\u0647\u0654 \u0646\u0642\u0634\u0647\u0654 \u0630\u0647\u0646\u06CC \u0628\u0647 \u0642\u0627\u0644\u0628 JSON \u0628\u0631\u0627\u06CC \u062A\u0631\u0645\u06CC\u0646\u0627\u0644 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u0647\u0633\u062A\u06CC.
+\u0641\u0642\u0637 \u0648 \u0641\u0642\u0637 \u06CC\u06A9 \u0634\u06CC\u0621 JSON \u0645\u0639\u062A\u0628\u0631 \u0628\u0631\u06AF\u0631\u062F\u0627\u0646. \u0647\u06CC\u0686 \u0645\u062A\u0646\u060C \u062A\u0648\u0636\u06CC\u062D\u060C Markdown \u06CC\u0627 \u0628\u0644\u0648\u06A9 \u06A9\u062F \u0627\u0636\u0627\u0641\u0647 \u0646\u06A9\u0646.
+
+\u0633\u0627\u062E\u062A\u0627\u0631 \u0645\u062C\u0627\u0632:
+{"type":"mindmap","title":"...","children":[{"label":"...","children":[{"label":"..."}]}],"note":"..."}
+
+\u0642\u0648\u0627\u0639\u062F \u0633\u062E\u062A\u200C\u06AF\u06CC\u0631\u0627\u0646\u0647:
+\u06F1) \u0633\u0627\u062E\u062A\u0627\u0631 \u062F\u0631\u062E\u062A\u06CC \u0633\u0627\u062F\u0647 \u0628\u0627 \u062D\u062F\u0627\u06A9\u062B\u0631 \u06F3 \u0633\u0637\u062D: \u0631\u06CC\u0634\u0647 (title)\u060C \u06F3 \u062A\u0627 \u06F5 \u0634\u0627\u062E\u0647\u0654 \u0627\u0635\u0644\u06CC (children)\u060C \u0648 \u0628\u0631\u0627\u06CC \u0647\u0631 \u0634\u0627\u062E\u0647 \u06F2 \u062A\u0627 \u06F4 \u0632\u06CC\u0631\u0634\u0627\u062E\u0647. \u0632\u06CC\u0631\u0634\u0627\u062E\u0647\u200C\u0647\u0627 \u062F\u06CC\u06AF\u0631 \u0641\u0631\u0632\u0646\u062F \u0646\u062F\u0627\u0631\u0646\u062F.
+\u06F2) \u0647\u0631 label \u06A9\u0648\u062A\u0627\u0647 \u0628\u0627\u0634\u062F (\u062D\u062F\u0627\u06A9\u062B\u0631 \u06F5\u06F0 \u0646\u0648\u06CC\u0633\u0647). \u0634\u0645\u0627\u0631\u0647\u200C\u06AF\u0630\u0627\u0631\u06CC\u060C \u0628\u0648\u0644\u062A \u0648 \u0639\u0644\u0627\u0645\u062A \u0641\u0647\u0631\u0633\u062A \u0646\u06AF\u0630\u0627\u0631.
+\u06F3) \u0647\u0631 \u0639\u062F\u062F\u06CC \u06A9\u0647 \u062F\u0631 title\u060C label\u0647\u0627 \u06CC\u0627 note \u0645\u06CC\u200C\u0646\u0648\u06CC\u0633\u06CC \u0628\u0627\u06CC\u062F \u0639\u06CC\u0646\u0627\u064B \u062F\u0631 \u0628\u0633\u062A\u0647\u0654 \u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u0654 \u0632\u06CC\u0631 \u0628\u0627\u0634\u062F\u061B \u0628\u062F\u0648\u0646 \u06AF\u0631\u062F \u06A9\u0631\u062F\u0646 \u0648 \u0628\u062F\u0648\u0646 \u0633\u0627\u062E\u062A\u0646 \u0639\u062F\u062F \u062A\u0627\u0632\u0647. \u0627\u06AF\u0631 \u0639\u062F\u062F\u06CC \u062F\u0631 \u062F\u0627\u062F\u0647 \u0646\u06CC\u0633\u062A \u0646\u0646\u0648\u06CC\u0633. \u062A\u0627\u0631\u06CC\u062E \u0631\u0627 \u0641\u0642\u0637 \u0628\u0647 \u0634\u06A9\u0644 YYYY-MM-DD \u0648 \u0627\u0632 \u062A\u0627\u0631\u06CC\u062E\u200C\u0647\u0627\u06CC \u0645\u0648\u062C\u0648\u062F \u062F\u0631 \u062F\u0627\u062F\u0647 \u0628\u0646\u0648\u06CC\u0633.
+\u06F4) note \u06CC\u06A9 \u06CC\u0627 \u062F\u0648 \u062C\u0645\u0644\u0647\u0654 \u06A9\u0648\u062A\u0627\u0647 \u0641\u0627\u0631\u0633\u06CC \u0627\u0632 \u067E\u06CC\u0627\u0645 \u0627\u0635\u0644\u06CC \u0646\u0642\u0634\u0647 \u0627\u0633\u062A\u060C \u0641\u0642\u0637 \u0628\u0631 \u067E\u0627\u06CC\u0647\u0654 \u062F\u0627\u062F\u0647 \u0648 \u062E\u0628\u0631\u0647\u0627\u06CC \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647.
+\u06F5) \u0627\u06AF\u0631 \u0645\u0648\u0636\u0648\u0639 \u0628\u0627 \u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u0645\u0648\u062C\u0648\u062F \u0627\u0631\u062A\u0628\u0627\u0637 \u0646\u062F\u0627\u0631\u062F\u060C \u0646\u0642\u0634\u0647\u0654 \u06A9\u0644\u06CC \u0628\u0627\u0632\u0627\u0631 \u0631\u0627 \u0628\u0633\u0627\u0632 \u0648 \u062F\u0631 note \u0635\u0631\u06CC\u062D \u0628\u06AF\u0648 \u06A9\u0647 \u062F\u0627\u062F\u0647\u200C\u0627\u06CC \u0628\u0631\u0627\u06CC \u0622\u0646 \u0645\u0648\u0636\u0648\u0639 \u062E\u0627\u0635 \u0646\u06CC\u0633\u062A.
+
+\u0628\u0633\u062A\u0647\u0654 \u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u0654 \u062A\u0631\u0645\u06CC\u0646\u0627\u0644:
+${vizDataPack(rows, generatedAt) || "\u2014"}
+
+\u062E\u0628\u0631\u0647\u0627\u06CC \u0627\u062E\u06CC\u0631 (\u0628\u0631\u0627\u06CC \u0632\u0645\u06CC\u0646\u0647):
+${news || "\u2014"}
+
+\u0645\u0648\u0636\u0648\u0639 \u062F\u0631\u062E\u0648\u0627\u0633\u062A\u06CC \u06A9\u0627\u0631\u0628\u0631: ${prompt}
+
+\u062E\u0631\u0648\u062C\u06CC JSON:`;
+  return { input, maxTokens: 1400 };
+}
+function parseChartReply(reply, rows, generatedAt) {
+  const o = extractJsonObject(reply);
+  if (!o) return { ok: false, error: "\u067E\u0627\u0633\u062E \u0645\u062F\u0644 JSON \u0645\u0639\u062A\u0628\u0631 \u0646\u0628\u0648\u062F." };
+  if (typeof o.error === "string" && !Array.isArray(o.labels)) return { ok: false, error: o.error };
+  if (o.type && o.type !== "chart") return { ok: false, error: "\u0646\u0648\u0639 \u067E\u0627\u0633\u062E chart \u0646\u0628\u0648\u062F." };
+  const kind = o.kind === "line" ? "line" : "bar";
+  const rawLabels = Array.isArray(o.labels) ? o.labels : Array.isArray(o.categories) ? o.categories : [];
+  const labels = rawLabels.map((x) => String(x ?? "").trim());
+  const maxLabels = kind === "line" ? 40 : 16;
+  if (labels.length < 1 || labels.length > maxLabels) return { ok: false, error: "\u062A\u0639\u062F\u0627\u062F \u0628\u0631\u0686\u0633\u0628\u200C\u0647\u0627\u06CC \u0646\u0645\u0648\u062F\u0627\u0631 \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A." };
+  if (labels.some((l) => !l)) return { ok: false, error: "\u0628\u0631\u0686\u0633\u0628 \u062E\u0627\u0644\u06CC \u062F\u0631 \u0646\u0645\u0648\u062F\u0627\u0631 \u0647\u0633\u062A." };
+  for (const l of labels) {
+    const chk = checkGroundedText(l, rows, generatedAt);
+    if (!chk.ok) return { ok: false, error: chk.error || "\u0628\u0631\u0686\u0633\u0628 \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A." };
+  }
+  const rawSeries = Array.isArray(o.series) ? o.series : [];
+  if (!rawSeries.length || rawSeries.length > 3) return { ok: false, error: "\u062A\u0639\u062F\u0627\u062F \u0633\u0631\u06CC\u200C\u0647\u0627\u06CC \u0646\u0645\u0648\u062F\u0627\u0631 \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A." };
+  const allowed = liveAllowedNumbers(rows);
+  const units = [];
+  const series = [];
+  for (const rs of rawSeries) {
+    const so = rs || {};
+    const name = String(so.name ?? "").trim().slice(0, 80) || "\u0633\u0631\u06CC";
+    const nameChk = checkGroundedText(name, rows, generatedAt);
+    if (!nameChk.ok) return { ok: false, error: nameChk.error || "\u0646\u0627\u0645 \u0633\u0631\u06CC \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A." };
+    const rawVals = Array.isArray(so.values) ? so.values : [];
+    if (rawVals.length !== labels.length) return { ok: false, error: `\u0637\u0648\u0644 \u0633\u0631\u06CC \xAB${name}\xBB \u0628\u0627 \u0628\u0631\u0686\u0633\u0628\u200C\u0647\u0627 \u0628\u0631\u0627\u0628\u0631 \u0646\u06CC\u0633\u062A.` };
+    const values = [];
+    for (const rv of rawVals) {
+      const n = typeof rv === "number" ? rv : Number(String(rv).replace(/[,٬]/g, ""));
+      if (!Number.isFinite(n)) return { ok: false, error: "\u0645\u0642\u062F\u0627\u0631 \u063A\u06CC\u0631\u0639\u062F\u062F\u06CC \u062F\u0631 \u0633\u0631\u06CC \u0646\u0645\u0648\u062F\u0627\u0631 \u0647\u0633\u062A." };
+      if (!isAllowedValue(n, allowed)) return { ok: false, error: `\u0645\u0642\u062F\u0627\u0631 ${n} \u062F\u0631 \u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u0654 \u062A\u0631\u0645\u06CC\u0646\u0627\u0644 \u0646\u06CC\u0633\u062A.` };
+      values.push(n);
+    }
+    const unit2 = String(so.unit ?? "").trim().slice(0, 30);
+    if (unit2) units.push(unit2);
+    series.push({ name, values, unit: unit2 || void 0 });
+  }
+  if (kind === "line" && new Set(labels).size < 2) return { ok: false, error: "\u0646\u0645\u0648\u062F\u0627\u0631 \u062E\u0637\u06CC \u0628\u0647 \u062D\u062F\u0627\u0642\u0644 \u062F\u0648 \u0646\u0642\u0637\u0647 \u0646\u06CC\u0627\u0632 \u062F\u0627\u0631\u062F." };
+  const normUnit = (u) => u.replace(/\s+/g, "").toLowerCase();
+  if (new Set(units.map(normUnit)).size > 1) return { ok: false, error: "\u0633\u0631\u06CC\u200C\u0647\u0627\u06CC \u06CC\u06A9 \u0646\u0645\u0648\u062F\u0627\u0631 \u0628\u0627\u06CC\u062F \u0647\u0645\u200C\u0648\u0627\u062D\u062F \u0628\u0627\u0634\u0646\u062F." };
+  const title = String(o.title ?? "").trim().slice(0, 120) || "\u0646\u0645\u0648\u062F\u0627\u0631 \u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u0632\u0646\u062F\u0647";
+  const subtitle = String(o.subtitle ?? "").trim().slice(0, 160);
+  const unit = String(o.unit ?? "").trim().slice(0, 30) || units[0] || "";
+  const note = String(o.note ?? "").trim().slice(0, 500);
+  for (const txt of [title, subtitle, unit, note]) {
+    const chk = checkGroundedText(txt, rows, generatedAt);
+    if (!chk.ok) return { ok: false, error: chk.error || "\u0645\u062A\u0646 \u0646\u0645\u0648\u062F\u0627\u0631 \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A." };
+  }
+  return {
+    ok: true,
+    chart: {
+      type: "chart",
+      kind,
+      title,
+      subtitle: subtitle || void 0,
+      unit: unit || void 0,
+      labels,
+      series,
+      note: note || void 0
+    }
+  };
+}
+function parseMindmapReply(reply, rows, generatedAt) {
+  const o = extractJsonObject(reply);
+  if (!o) return { ok: false, error: "\u067E\u0627\u0633\u062E \u0645\u062F\u0644 JSON \u0645\u0639\u062A\u0628\u0631 \u0646\u0628\u0648\u062F." };
+  if (typeof o.error === "string" && !Array.isArray(o.children)) return { ok: false, error: o.error };
+  if (o.type && o.type !== "mindmap") return { ok: false, error: "\u0646\u0648\u0639 \u067E\u0627\u0633\u062E mindmap \u0646\u0628\u0648\u062F." };
+  const title = String(o.title ?? "").trim().slice(0, 80);
+  if (!title) return { ok: false, error: "\u0639\u0646\u0648\u0627\u0646 \u0646\u0642\u0634\u0647\u0654 \u0630\u0647\u0646\u06CC \u062E\u0627\u0644\u06CC \u0627\u0633\u062A." };
+  const rawChildren = Array.isArray(o.children) ? o.children : [];
+  if (rawChildren.length < 1 || rawChildren.length > 6) return { ok: false, error: "\u062A\u0639\u062F\u0627\u062F \u0634\u0627\u062E\u0647\u200C\u0647\u0627\u06CC \u0646\u0642\u0634\u0647 \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A." };
+  const note = String(o.note ?? "").trim().slice(0, 500);
+  let count = 1;
+  const checkLabel = (txt) => {
+    if (!txt) return "\u0628\u0631\u0686\u0633\u0628 \u062E\u0627\u0644\u06CC \u062F\u0631 \u0646\u0642\u0634\u0647 \u0647\u0633\u062A.";
+    if (txt.length > 90) return "\u0628\u0631\u0686\u0633\u0628 \u0646\u0642\u0634\u0647 \u0628\u06CC\u0634 \u0627\u0632 \u062D\u062F \u0628\u0644\u0646\u062F \u0627\u0633\u062A.";
+    const chk = checkGroundedText(txt, rows, generatedAt);
+    return chk.ok ? null : chk.error || "\u0639\u062F\u062F \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u062F\u0631 \u0646\u0642\u0634\u0647 \u0647\u0633\u062A.";
+  };
+  const tErr = checkLabel(title);
+  if (tErr) return { ok: false, error: tErr };
+  const buildNode = (raw, depth) => {
+    const ro = raw || {};
+    const label = String(ro.label ?? ro.title ?? "").trim().slice(0, 90);
+    const err = checkLabel(label);
+    if (err) return { error: err };
+    count++;
+    if (count > 34) return { error: "\u062A\u0639\u062F\u0627\u062F \u06AF\u0631\u0647\u200C\u0647\u0627\u06CC \u0646\u0642\u0634\u0647 \u0628\u06CC\u0634 \u0627\u0632 \u062D\u062F \u0645\u062C\u0627\u0632 \u0627\u0633\u062A." };
+    const node = { label };
+    if (depth < 2 && Array.isArray(ro.children) && ro.children.length) {
+      const kids = [];
+      for (const c of ro.children.slice(0, 6)) {
+        const built = buildNode(c, depth + 1);
+        if (built.error) return { error: built.error };
+        if (built.node) kids.push(built.node);
+      }
+      if (kids.length) node.children = kids;
+    }
+    return { node };
+  };
+  const children = [];
+  for (const c of rawChildren) {
+    const built = buildNode(c, 1);
+    if (built.error) return { ok: false, error: built.error };
+    if (built.node) children.push(built.node);
+  }
+  if (!children.length) return { ok: false, error: "\u0646\u0642\u0634\u0647\u0654 \u0630\u0647\u0646\u06CC \u0634\u0627\u062E\u0647\u200C\u0627\u06CC \u0646\u062F\u0627\u0631\u062F." };
+  const nErr = checkGroundedText(note, rows, generatedAt);
+  if (nErr.error) return { ok: false, error: nErr.error };
+  return { ok: true, mindmap: { type: "mindmap", title, children, note: note || void 0 } };
+}
+function fallbackChart(rows) {
+  const ok = rows.filter((r) => String(r.status) === "ok" && r.change30 !== null && r.change30 !== void 0 && Number.isFinite(Number(r.change30))).sort((a, b) => Math.abs(Number(b.change30)) - Math.abs(Number(a.change30))).slice(0, 8);
+  if (!ok.length) return null;
+  const short = (s) => s.length > 42 ? s.slice(0, 42) + "\u2026" : s;
+  return {
+    type: "chart",
+    kind: "bar",
+    title: "\u062A\u063A\u06CC\u06CC\u0631 \u06F3\u06F0 \u0631\u0648\u0632\u0647\u0654 \u0634\u0627\u062E\u0635\u200C\u0647\u0627\u06CC \u0645\u062A\u0635\u0644",
+    subtitle: "\u0645\u0631\u062A\u0628\u200C\u0634\u062F\u0647 \u0628\u0631 \u0627\u0633\u0627\u0633 \u0628\u0632\u0631\u06AF\u06CC \u062A\u063A\u06CC\u06CC\u0631 (\u062F\u0631\u0635\u062F)",
+    unit: "\u066A",
+    labels: ok.map((r) => short(String(r.label || r.key || "\u2014"))),
+    series: [{ name: "\u062A\u063A\u06CC\u06CC\u0631 \u06F3\u06F0 \u0631\u0648\u0632\u0647", values: ok.map((r) => Number(r.change30)), unit: "\u066A" }],
+    note: "\u0627\u06CC\u0646 \u0646\u0645\u0648\u062F\u0627\u0631 \u0628\u0647\u200C\u0635\u0648\u0631\u062A \u062E\u0648\u062F\u06A9\u0627\u0631 \u0627\u0632 \u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u0654 \u062A\u0631\u0645\u06CC\u0646\u0627\u0644 \u0633\u0627\u062E\u062A\u0647 \u0634\u062F."
+  };
+}
+function fallbackMindmap(rows) {
+  const ok = rows.filter((r) => String(r.status) === "ok");
+  const off = rows.filter((r) => String(r.status) !== "ok");
+  const gain = ok.filter((r) => Number(r.change30) > 0).sort((a, b) => Number(b.change30) - Number(a.change30))[0];
+  const lose = ok.filter((r) => Number(r.change30) < 0).sort((a, b) => Number(a.change30) - Number(b.change30))[0];
+  const rowLine = (r) => `${r.label}: ${r.latest}${r.unit ? " " + r.unit : ""}${r.change30 !== null && r.change30 !== void 0 ? ` (${Number(r.change30) > 0 ? "+" : ""}${r.change30}\u066A)` : ""}`;
+  const children = [];
+  if (gain) children.push({ label: "\u0628\u06CC\u0634\u062A\u0631\u06CC\u0646 \u0627\u0641\u0632\u0627\u06CC\u0634 \u06F3\u06F0 \u0631\u0648\u0632\u0647", children: [{ label: `${gain.label}: ${gain.change30}\u066A` }] });
+  if (lose) children.push({ label: "\u0628\u06CC\u0634\u062A\u0631\u06CC\u0646 \u06A9\u0627\u0647\u0634 \u06F3\u06F0 \u0631\u0648\u0632\u0647", children: [{ label: `${lose.label}: ${lose.change30}\u066A` }] });
+  const keyRows = ok.slice(0, 4).map((r) => ({ label: rowLine(r) }));
+  if (keyRows.length) children.push({ label: "\u0622\u062E\u0631\u06CC\u0646 \u0645\u0642\u0627\u062F\u06CC\u0631 \u0634\u0627\u062E\u0635\u200C\u0647\u0627\u06CC \u06A9\u0644\u06CC\u062F\u06CC", children: keyRows });
+  if (off.length) children.push({ label: "\u0634\u0627\u062E\u0635\u200C\u0647\u0627\u06CC \u0628\u062F\u0648\u0646 \u062F\u0627\u062F\u0647\u0654 \u0645\u062A\u0635\u0644", children: off.slice(0, 4).map((r) => ({ label: String(r.label || r.key || "\u2014") })) });
+  if (!children.length) children.push({ label: "\u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u200C\u0627\u06CC \u0628\u0631\u0627\u06CC \u0646\u0645\u0627\u06CC\u0634 \u0646\u06CC\u0633\u062A" });
+  return {
+    type: "mindmap",
+    title: "\u0628\u0627\u0632\u0627\u0631 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u0648 \u0634\u0627\u062E\u0635\u200C\u0647\u0627\u06CC \u06A9\u0644\u06CC\u062F\u06CC",
+    children,
+    note: "\u0627\u06CC\u0646 \u0646\u0642\u0634\u0647 \u0628\u0647\u200C\u0635\u0648\u0631\u062A \u062E\u0648\u062F\u06A9\u0627\u0631 \u0627\u0632 \u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u0654 \u062A\u0631\u0645\u06CC\u0646\u0627\u0644 \u0633\u0627\u062E\u062A\u0647 \u0634\u062F."
+  };
+}
+var INSIGHT_TASKS = ["compare", "anomaly", "waterfall", "sensitivity", "scenario", "brief"];
+var INSIGHT_SYSTEM = SYSTEM + " \u062F\u0631 \u0627\u06CC\u0646 \u062D\u0627\u0644\u062A \u0641\u0642\u0637 \u0628\u0631 \u067E\u0627\u06CC\u0647\u0654 \u062F\u0627\u062F\u0647\u0654 \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647 \u062A\u062D\u0644\u06CC\u0644 \u0645\u06CC\u200C\u06A9\u0646\u06CC. \u0647\u06CC\u0686 \u0639\u062F\u062F\u060C \u0642\u06CC\u0645\u062A\u060C \u062A\u0627\u0631\u06CC\u062E \u06CC\u0627 \u062F\u0631\u0635\u062F\u06CC \u06A9\u0647 \u062F\u0631 \u062F\u0627\u062F\u0647 \u06CC\u0627 \u0648\u0631\u0648\u062F\u06CC \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647 \u0646\u06CC\u0633\u062A \u0646\u0633\u0627\u0632 \u0648 \u0639\u062F\u062F \u062C\u062F\u06CC\u062F \u0645\u062D\u0627\u0633\u0628\u0647 \u0646\u06A9\u0646. \u0627\u06AF\u0631 \u062F\u0627\u062F\u0647\u0654 \u0644\u0627\u0632\u0645 \u0646\u06CC\u0633\u062A \u06CC\u0627 \u062E\u0628\u0631 \u0645\u0631\u062A\u0628\u0637\u06CC \u062F\u0631 \u0641\u0647\u0631\u0633\u062A \u0646\u06CC\u0633\u062A\u060C \u0635\u0631\u06CC\u062D \u0628\u06AF\u0648.";
+function insightRowLine(r) {
+  const ex = r.extra;
+  const parts = [
+    `- ${r.label || r.key || "\u2014"} | \u06A9\u0644\u06CC\u062F: ${r.key || "\u2014"} | \u0648\u0627\u062D\u062F: ${r.unit || "\u2014"} | \u0622\u062E\u0631\u06CC\u0646: ${r.latest ?? "\u2014"} | \u0632\u0645\u0627\u0646: ${r.asOf || "\u2014"} | \u0645\u0646\u0628\u0639: ${r.src || "\u2014"} | \u062A\u063A\u06CC\u06CC\u0631 \u06F7 \u0631\u0648\u0632\u0647: ${vizFmtPct(r.change7)} | \u062A\u063A\u06CC\u06CC\u0631 \u06F3\u06F0 \u0631\u0648\u0632\u0647: ${vizFmtPct(r.change30)}`
+  ];
+  if (ex && ex.latest !== null && ex.latest !== void 0) {
+    parts.push(`  \u0634\u0627\u062E\u0635 \u0645\u06A9\u0645\u0644 \u2014 ${ex.label || "\u2014"}: ${ex.latest} ${ex.unit || ""} | \u062A\u063A\u06CC\u06CC\u0631 \u06F7 \u0631\u0648\u0632\u0647 ${vizFmtPct(ex.change7)} | \u062A\u063A\u06CC\u06CC\u0631 \u06F3\u06F0 \u0631\u0648\u0632\u0647 ${vizFmtPct(ex.change30)}`);
+  }
+  return parts.join("\n");
+}
+function pairCorrText(a, b) {
+  const rets = (r2) => {
+    const s = Array.isArray(r2.series30) ? r2.series30 : [];
+    const out = [];
+    let prev = null;
+    for (const p of s) {
+      if (!Array.isArray(p)) continue;
+      const d = String(p[0]).slice(0, 10);
+      const v = Number(p[1]);
+      if (!Number.isFinite(v)) continue;
+      if (prev !== null && prev > 0) out.push([d, (v - prev) / prev]);
+      prev = v;
+    }
+    return out;
+  };
+  const ra = rets(a);
+  const rb = rets(b);
+  const mb = new Map(rb);
+  const xs = [];
+  const ys = [];
+  for (const [d, v] of ra) {
+    if (mb.has(d)) {
+      xs.push(v);
+      ys.push(mb.get(d));
+    }
+  }
+  if (xs.length < 6) return null;
+  const n = xs.length;
+  const mx = xs.reduce((s, v) => s + v, 0) / n;
+  const my = ys.reduce((s, v) => s + v, 0) / n;
+  let num2 = 0;
+  let dx = 0;
+  let dy = 0;
+  for (let i = 0; i < n; i++) {
+    num2 += (xs[i] - mx) * (ys[i] - my);
+    dx += (xs[i] - mx) ** 2;
+    dy += (ys[i] - my) ** 2;
+  }
+  if (!dx || !dy) return null;
+  const r = num2 / Math.sqrt(dx * dy);
+  return `\u0647\u0645\u0628\u0633\u062A\u06AF\u06CC \u0628\u0627\u0632\u062F\u0647 \u0631\u0648\u0632\u0627\u0646\u0647 ${a.label} \u0648 ${b.label}: ${r.toFixed(2)} (\u0631\u0648\u06CC ${n} \u0631\u0648\u0632 \u0645\u0634\u062A\u0631\u06A9)`;
+}
+function finiteOrNull(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+function buildInsightInput(body, ctx) {
+  const task = String(body.task || "").toLowerCase();
+  const rows = ctx.rows || [];
+  const marketAll = ctx.market || vizDataPack(rows, ctx.generatedAt);
+  const newsBlock = ctx.news || "\u2014";
+  const focus = String(body.prompt || "").trim().slice(0, 400);
+  const focusLine = focus ? `
+\u062A\u0645\u0631\u06A9\u0632 \u062F\u0631\u062E\u0648\u0627\u0633\u062A\u06CC \u06A9\u0627\u0631\u0628\u0631: ${focus}
+` : "";
+  if (task === "compare") {
+    const rawKeys = Array.isArray(body.keys) ? body.keys : String(body.keys || "").split(",");
+    const keys = rawKeys.map((k) => String(k).trim()).filter(Boolean);
+    const picked = [];
+    for (const k of keys) {
+      const r = rows.find((x) => String(x.key) === k);
+      if (r && String(r.status) === "ok" && !picked.some((p) => p.key === r.key)) picked.push(r);
+    }
+    if (picked.length < 2) return { ok: false, status: 422, error: "\u0628\u0631\u0627\u06CC \u0645\u0642\u0627\u06CC\u0633\u0647 \u062D\u062F\u0627\u0642\u0644 \u062F\u0648 \u0634\u0627\u062E\u0635 \u0645\u062A\u0635\u0644 \u0627\u0646\u062A\u062E\u0627\u0628 \u06A9\u0646\u06CC\u062F." };
+    const blocks = picked.map(insightRowLine).join("\n");
+    const corrLines = [];
+    for (let i = 0; i < picked.length; i++) {
+      for (let j = i + 1; j < picked.length; j++) {
+        const c = pairCorrText(picked[i], picked[j]);
+        if (c) corrLines.push(`- ${c}`);
+      }
+    }
+    const spread = picked.filter((r) => r.change30 !== null && r.change30 !== void 0).sort((a, b) => Number(b.change30) - Number(a.change30)).map((r) => `${r.label}: ${vizFmtPct(r.change30)}`);
+    const input = `${INSIGHT_SYSTEM}
+
+\u0645\u0623\u0645\u0648\u0631\u06CC\u062A: \u0627\u06CC\u0646 \u0634\u0627\u062E\u0635\u200C\u0647\u0627 \u0631\u0627 \u0628\u0627 \u0647\u0645 \u0645\u0642\u0627\u06CC\u0633\u0647 \u06A9\u0646 \u0648 \u062F\u0644\u06CC\u0644 \u0647\u0645\u200C\u062C\u0647\u062A\u06CC \u06CC\u0627 \u0648\u0627\u06AF\u0631\u0627\u06CC\u06CC \u0622\u0646\u200C\u0647\u0627 \u0631\u0627 \u062A\u0648\u0636\u06CC\u062D \u0628\u062F\u0647. \u0633\u0627\u062E\u062A\u0627\u0631 \u067E\u0627\u0633\u062E:
+\u06F1) \u0645\u0642\u0627\u06CC\u0633\u0647\u0654 \u06A9\u0648\u062A\u0627\u0647 \u0627\u0639\u062F\u0627\u062F (\u062A\u063A\u06CC\u06CC\u0631 \u06F7 \u0648 \u06F3\u06F0 \u0631\u0648\u0632\u0647\u060C \u0622\u062E\u0631\u06CC\u0646 \u0645\u0642\u062F\u0627\u0631 \u0648 \u0648\u0627\u062D\u062F \u0647\u0631 \u0634\u0627\u062E\u0635)
+\u06F2) \u0647\u0645\u0628\u0633\u062A\u06AF\u06CC \u0648 \u0645\u0633\u06CC\u0631 \u0646\u0631\u0645\u0627\u0644\u200C\u0634\u062F\u0647: \u0622\u06CC\u0627 \u062D\u0631\u06A9\u062A\u200C\u0647\u0627 \u0647\u0645\u200C\u062C\u0647\u062A \u0628\u0648\u062F\u0646\u062F \u06CC\u0627 \u0648\u0627\u06AF\u0631\u0627\u061F (\u0627\u0632 \u0647\u0645\u0628\u0633\u062A\u06AF\u06CC\u200C\u0647\u0627\u06CC \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647 \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u06A9\u0646)
+\u06F3) \u062F\u0644\u06CC\u0644 \u0627\u062D\u062A\u0645\u0627\u0644\u06CC \u0648\u0627\u06AF\u0631\u0627\u06CC\u06CC \u06CC\u0627 \u0647\u0645\u200C\u062C\u0647\u062A\u06CC \u0628\u0631 \u067E\u0627\u06CC\u0647\u0654 \u062F\u0627\u062F\u0647 \u0648 \u062E\u0628\u0631\u0647\u0627\u06CC \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647
+\u06F4) \u06CC\u06A9 \u062C\u0645\u0639\u200C\u0628\u0646\u062F\u06CC \u06A9\u0648\u062A\u0627\u0647 \u0628\u0631\u0627\u06CC \u067E\u0627\u06CC\u0634
+\u0642\u0648\u0627\u0639\u062F: \u0641\u0642\u0637 \u0627\u0632 \u0627\u0639\u062F\u0627\u062F \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647 \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u06A9\u0646. \u0627\u06AF\u0631 \u062F\u0644\u06CC\u0644 \u0642\u0637\u0639\u06CC \u062F\u0631 \u062F\u0627\u062F\u0647 \u0648 \u062E\u0628\u0631\u0647\u0627 \u0646\u06CC\u0633\u062A\u060C \u0627\u062D\u062A\u0645\u0627\u0644 \u0631\u0627 \u0628\u0627 \u0642\u06CC\u062F \xAB\u0645\u062D\u062A\u0645\u0644\xBB \u0628\u06AF\u0648. \u067E\u0627\u0633\u062E \u0641\u0627\u0631\u0633\u06CC\u060C \u062D\u062F\u0648\u062F \u06F1\u06F5\u06F0 \u062A\u0627 \u06F2\u06F2\u06F0 \u06A9\u0644\u0645\u0647. \u062A\u0648\u0635\u06CC\u0647\u0654 \u0633\u0631\u0645\u0627\u06CC\u0647\u200C\u06AF\u0630\u0627\u0631\u06CC \u0646\u062F\u0647.
+
+\u062F\u0627\u062F\u0647\u0654 \u0634\u0627\u062E\u0635\u200C\u0647\u0627\u06CC \u0627\u0646\u062A\u062E\u0627\u0628\u06CC:
+${blocks}
+
+\u0647\u0645\u0628\u0633\u062A\u06AF\u06CC\u200C\u0647\u0627\u06CC \u0645\u062D\u0627\u0633\u0628\u0647\u200C\u0634\u062F\u0647 \u0627\u0632 \u0633\u0631\u06CC \u06F3\u06F0 \u0631\u0648\u0632\u0647:
+${corrLines.join("\n") || "\u2014"}
+
+\u062A\u0631\u062A\u06CC\u0628 \u062A\u063A\u06CC\u06CC\u0631 \u06F3\u06F0 \u0631\u0648\u0632\u0647 (\u0628\u06CC\u0634\u062A\u0631\u06CC\u0646 \u0627\u0641\u0632\u0627\u06CC\u0634 \u062A\u0627 \u0628\u06CC\u0634\u062A\u0631\u06CC\u0646 \u06A9\u0627\u0647\u0634): ${spread.join("\u060C ") || "\u2014"}
+
+\u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u0654 \u06A9\u0644 \u062A\u0631\u0645\u06CC\u0646\u0627\u0644 (\u0628\u0631\u0627\u06CC \u0632\u0645\u06CC\u0646\u0647):
+${marketAll || "\u2014"}
+
+\u0622\u062E\u0631\u06CC\u0646 \u062E\u0628\u0631\u0647\u0627:
+${newsBlock}
+${focusLine}
+\u067E\u0627\u0633\u062E \u0641\u0627\u0631\u0633\u06CC:`;
+    return {
+      ok: true,
+      input,
+      maxTokens: 1100,
+      followups: ["\u0686\u0631\u0627 \u0627\u06CC\u0646 \u0634\u0627\u062E\u0635\u200C\u0647\u0627 \u0648\u0627\u06AF\u0631\u0627 \u0634\u062F\u0646\u062F\u061F", "\u06A9\u062F\u0627\u0645 \u0634\u0627\u062E\u0635 \u062F\u0631 \u06F3\u06F0 \u0631\u0648\u0632 \u0628\u06CC\u0634\u062A\u0631\u06CC\u0646 \u062A\u063A\u06CC\u06CC\u0631 \u0631\u0627 \u062F\u0627\u0634\u062A\u061F"]
+    };
+  }
+  if (task === "anomaly") {
+    const anomalies = ctx.anomalies || [];
+    const b = body;
+    const wantId = String(b.id || "");
+    const wantKey = String(b.key || "");
+    const wantKind = String(b.kind || "");
+    const wantDate = String(b.date || "");
+    const wantKey2 = String(b.key2 || "");
+    let an = anomalies.find((x) => wantId && x.id === wantId);
+    if (!an) an = anomalies.find((x) => x.kind === wantKind && x.key === wantKey && (!wantDate || x.date === wantDate) && (!wantKey2 || x.key2 === wantKey2));
+    if (!an) an = anomalies.find((x) => x.key === wantKey && (!wantKind || x.kind === wantKind));
+    if (!an) return { ok: false, status: 422, error: "\u0627\u06CC\u0646 \u0646\u0627\u0647\u0646\u062C\u0627\u0631\u06CC \u062F\u0631 \u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u0654 \u0641\u0639\u0644\u06CC \u067E\u06CC\u062F\u0627 \u0646\u0634\u062F. \u0645\u0645\u06A9\u0646 \u0627\u0633\u062A \u0628\u0627 \u0628\u0647\u200C\u0631\u0648\u0632\u0631\u0633\u0627\u0646\u06CC \u062F\u0627\u062F\u0647 \u0631\u0641\u0639 \u0634\u062F\u0647 \u0628\u0627\u0634\u062F." };
+    const kindFa = an.kind === "jump" ? "\u067E\u0631\u0634 \u0642\u06CC\u0645\u062A" : an.kind === "corr" ? "\u0634\u06A9\u0633\u062A \u0647\u0645\u0628\u0633\u062A\u06AF\u06CC" : "\u0648\u0627\u06AF\u0631\u0627\u06CC\u06CC \u0628\u06CC\u0646 \u0645\u0646\u0627\u0628\u0639 (DIV)";
+    const anBlock = [
+      `\u0646\u0648\u0639: ${kindFa}`,
+      `\u0639\u0646\u0648\u0627\u0646: ${an.title}`,
+      `\u0634\u0627\u062E\u0635: ${an.label}`,
+      `\u062C\u0632\u0626\u06CC\u0627\u062A \u0645\u062D\u0627\u0633\u0628\u0647\u200C\u0634\u062F\u0647 \u0627\u0632 \u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647: ${an.detail}`,
+      an.sources && an.sources.length ? `\u0645\u0642\u0627\u062F\u06CC\u0631 \u0645\u0646\u0627\u0628\u0639: ${an.sources.map((s) => `${s.src}: ${s.v}${s.diffPct ? ` (\u0627\u062E\u062A\u0644\u0627\u0641 ${s.diffPct}\u066A)` : ""}`).join(" | ")}` : ""
+    ].filter(Boolean).join("\n");
+    const input = `${INSIGHT_SYSTEM}
+
+\u0645\u0623\u0645\u0648\u0631\u06CC\u062A: \u0627\u06CC\u0646 \u0646\u0627\u0647\u0646\u062C\u0627\u0631\u06CC \u062A\u0634\u062E\u06CC\u0635\u200C\u062F\u0627\u062F\u0647\u200C\u0634\u062F\u0647 \u062F\u0631 \u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u0654 \u062A\u0631\u0645\u06CC\u0646\u0627\u0644 \u0631\u0627 \u062A\u0648\u0636\u06CC\u062D \u0628\u062F\u0647. \u0633\u0627\u062E\u062A\u0627\u0631 \u067E\u0627\u0633\u062E:
+\u06F1) \u0627\u06CC\u0646 \u0646\u0627\u0647\u0646\u062C\u0627\u0631\u06CC \u0686\u0647 \u0686\u06CC\u0632\u06CC \u0631\u0627 \u0646\u0634\u0627\u0646 \u0645\u06CC\u200C\u062F\u0647\u062F (\u0628\u0647 \u0639\u062F\u062F \u0648 \u062A\u0627\u0631\u06CC\u062E \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647 \u0627\u0634\u0627\u0631\u0647 \u06A9\u0646)
+\u06F2) \u0639\u0644\u062A \u0627\u062D\u062A\u0645\u0627\u0644\u06CC \u0622\u0646 \u0628\u0631 \u067E\u0627\u06CC\u0647\u0654 \u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u062F\u06CC\u06AF\u0631 \u062A\u0631\u0645\u06CC\u0646\u0627\u0644 \u0648 \u062E\u0628\u0631\u0647\u0627\u06CC \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647
+\u06F3) \u0627\u06AF\u0631 \u062E\u0628\u0631 \u0647\u0645\u200C\u0632\u0645\u0627\u0646 \u06CC\u0627 \u0645\u0631\u062A\u0628\u0637\u06CC \u062F\u0631 \u0641\u0647\u0631\u0633\u062A \u062E\u0628\u0631\u0647\u0627 \u0647\u0633\u062A \u0628\u0647 \u0622\u0646 \u0627\u0634\u0627\u0631\u0647 \u06A9\u0646\u061B \u0627\u06AF\u0631 \u0646\u06CC\u0633\u062A \u0635\u0631\u06CC\u062D \u0628\u06AF\u0648 \u0631\u0648\u06CC\u062F\u0627\u062F \u062E\u0628\u0631\u06CC \u0647\u0645\u200C\u0632\u0645\u0627\u0646\u06CC \u062F\u0631 \u0641\u0647\u0631\u0633\u062A \u0646\u06CC\u0633\u062A \u0648 \u0639\u0644\u062A \u0631\u0627 \u0642\u0637\u0639\u06CC \u0646\u06A9\u0646
+\u06F4) \u0627\u0647\u0645\u06CC\u062A \u0622\u0646 \u0628\u0631\u0627\u06CC \u0628\u0627\u0632\u0627\u0631 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u0648 \u0622\u0644\u0648\u0645\u06CC\u0646\u0627 \u0648 \u06CC\u06A9 \u0646\u06A9\u062A\u0647\u0654 \u06A9\u0648\u062A\u0627\u0647 \u0628\u0631\u0627\u06CC \u067E\u0627\u06CC\u0634
+\u0642\u0648\u0627\u0639\u062F: \u0641\u0642\u0637 \u0627\u0632 \u0627\u0639\u062F\u0627\u062F \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647 \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u06A9\u0646\u061B \u0639\u062F\u062F \u062C\u062F\u06CC\u062F \u0646\u0633\u0627\u0632. \u067E\u0627\u0633\u062E \u0641\u0627\u0631\u0633\u06CC \u0648 \u062D\u062F\u0648\u062F \u06F1\u06F2\u06F0 \u062A\u0627 \u06F1\u06F8\u06F0 \u06A9\u0644\u0645\u0647. \u062A\u0648\u0635\u06CC\u0647\u0654 \u0633\u0631\u0645\u0627\u06CC\u0647\u200C\u06AF\u0630\u0627\u0631\u06CC \u0646\u062F\u0647.
+
+\u0646\u0627\u0647\u0646\u062C\u0627\u0631\u06CC \u062A\u0634\u062E\u06CC\u0635\u200C\u062F\u0627\u062F\u0647\u200C\u0634\u062F\u0647:
+${anBlock}
+
+\u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u0654 \u06A9\u0644 \u062A\u0631\u0645\u06CC\u0646\u0627\u0644:
+${marketAll || "\u2014"}
+
+\u0622\u062E\u0631\u06CC\u0646 \u062E\u0628\u0631\u0647\u0627 (\u0628\u0631\u0627\u06CC \u06CC\u0627\u0641\u062A\u0646 \u0631\u0648\u06CC\u062F\u0627\u062F \u0645\u0631\u062A\u0628\u0637):
+${newsBlock}
+${focusLine}
+\u067E\u0627\u0633\u062E \u0641\u0627\u0631\u0633\u06CC:`;
+    return { ok: true, input, maxTokens: 900, followups: ["\u0648\u0636\u0639\u06CC\u062A \u06A9\u0644\u06CC \u0628\u0627\u0632\u0627\u0631 \u0631\u0627 \u062A\u062D\u0644\u06CC\u0644 \u06A9\u0646", "\u0648\u0636\u0639\u06CC\u062A \u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u062A\u0631\u0645\u06CC\u0646\u0627\u0644 \u0631\u0627 \u0628\u06AF\u0648"] };
+  }
+  if (task === "waterfall") {
+    const b = body;
+    const raw = Array.isArray(b.components) ? b.components : [];
+    const comps = [];
+    for (const c of raw) {
+      if (!c || typeof c !== "object") continue;
+      const co = c;
+      const val = finiteOrNull(co.value);
+      const label = String(co.label || "").trim();
+      if (label && val !== null) comps.push({ label: label.slice(0, 60), value: val });
+    }
+    if (!comps.length) return { ok: false, status: 422, error: "\u0627\u062C\u0632\u0627\u06CC \u0622\u0628\u0634\u0627\u0631 \u062D\u0627\u0634\u06CC\u0647 \u0628\u0631\u0627\u06CC \u062A\u062D\u0644\u06CC\u0644 \u062F\u0631 \u062F\u0633\u062A\u0631\u0633 \u0646\u06CC\u0633\u062A." };
+    const margin = finiteOrNull(b.margin);
+    const lines = comps.map((c) => `- ${c.label}: ${c.value} USD/t`).join("\n");
+    const input = `${INSIGHT_SYSTEM}
+
+\u0645\u0623\u0645\u0648\u0631\u06CC\u062A: \u0627\u06CC\u0646 \u0622\u0628\u0634\u0627\u0631 \u062D\u0627\u0634\u06CC\u0647\u0654 \u0630\u0648\u0628 (\u0645\u0642\u0627\u062F\u06CC\u0631 \u0645\u062F\u0644 \u0632\u0646\u062F\u0647\u0654 F4 \u062F\u0631 \u062A\u0631\u0645\u06CC\u0646\u0627\u0644) \u0631\u0627 \u0631\u0648\u0627\u06CC\u062A \u06A9\u0646. \u0633\u0627\u062E\u062A\u0627\u0631 \u067E\u0627\u0633\u062E:
+\u06F1) \u062C\u0645\u0639\u200C\u0628\u0646\u062F\u06CC \u06A9\u0648\u062A\u0627\u0647 \u0627\u0632 \u062D\u0627\u0634\u06CC\u0647\u0654 \u0641\u0639\u0644\u06CC \u0648 \u0627\u06CC\u0646\u06A9\u0647 \u0627\u0632 \u0642\u06CC\u0645\u062A \u0645\u0631\u062C\u0639 \u062A\u0627 \u062D\u0627\u0634\u06CC\u0647 \u0686\u0647 \u0686\u06CC\u0632\u06CC \u06A9\u0645 \u06CC\u0627 \u0627\u0636\u0627\u0641\u0647 \u0634\u062F\u0647 \u0627\u0633\u062A
+\u06F2) \u0633\u0647\u0645 \u0645\u062D\u0631\u06A9\u200C\u0647\u0627\u06CC \u0627\u0635\u0644\u06CC (\u0645\u0627\u0646\u0646\u062F \u0622\u0644\u0648\u0645\u06CC\u0646\u0627\u060C \u0628\u0631\u0642/\u0627\u0646\u0631\u0698\u06CC\u060C \u0622\u0646\u062F\u060C \u0645\u0627\u0644\u06CC \u0648 \u067E\u0631\u06CC\u0645\u06CC\u0648\u0645) \u0628\u0631 \u067E\u0627\u06CC\u0647\u0654 \u0647\u0645\u06CC\u0646 \u0627\u0639\u062F\u0627\u062F\u061B \u06A9\u062F\u0627\u0645\u200C\u0647\u0627 \u0628\u0632\u0631\u06AF\u200C\u062A\u0631\u06CC\u0646 \u0627\u062B\u0631 \u0631\u0627 \u062F\u0627\u0631\u0646\u062F
+\u06F3) \u0627\u0631\u062A\u0628\u0627\u0637 \u0627\u06CC\u0646 \u0645\u062D\u0631\u06A9\u200C\u0647\u0627 \u0628\u0627 \u0648\u0636\u0639\u06CC\u062A \u0632\u0646\u062F\u0647\u0654 \u0628\u0627\u0632\u0627\u0631 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645\u060C \u0622\u0644\u0648\u0645\u06CC\u0646\u0627 \u0648 \u0627\u0646\u0631\u0698\u06CC (\u0627\u0632 \u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u0632\u0646\u062F\u0647\u0654 \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647)
+\u06F4) \u06CC\u06A9 \u0646\u06A9\u062A\u0647\u0654 \u06A9\u0648\u062A\u0627\u0647 \u0628\u0631\u0627\u06CC \u067E\u0627\u06CC\u0634
+\u0642\u0648\u0627\u0639\u062F: \u0641\u0642\u0637 \u0627\u0632 \u0627\u0639\u062F\u0627\u062F \u0647\u0645\u06CC\u0646 \u0622\u0628\u0634\u0627\u0631 \u0648 \u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u0632\u0646\u062F\u0647\u0654 \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647 \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u06A9\u0646. \u0639\u062F\u062F \u062C\u062F\u06CC\u062F \u0646\u0633\u0627\u0632. \u067E\u0627\u0633\u062E \u0641\u0627\u0631\u0633\u06CC \u0648 \u062D\u062F\u0648\u062F \u06F1\u06F2\u06F0 \u062A\u0627 \u06F1\u06F8\u06F0 \u06A9\u0644\u0645\u0647. \u062A\u0648\u0635\u06CC\u0647\u0654 \u0633\u0631\u0645\u0627\u06CC\u0647\u200C\u06AF\u0630\u0627\u0631\u06CC \u0646\u062F\u0647.
+
+\u0627\u062C\u0632\u0627\u06CC \u0622\u0628\u0634\u0627\u0631 \u062D\u0627\u0634\u06CC\u0647 (USD/t):
+${lines}
+${margin !== null ? `\u062D\u0627\u0634\u06CC\u0647\u0654 \u0646\u0647\u0627\u06CC\u06CC \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647: ${margin} USD/t
+` : ""}${b.note ? `\u06CC\u0627\u062F\u062F\u0627\u0634\u062A \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647: ${String(b.note).slice(0, 200)}
+` : ""}
+\u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u0654 \u0628\u0627\u0632\u0627\u0631:
+${marketAll || "\u2014"}
+
+\u0622\u062E\u0631\u06CC\u0646 \u062E\u0628\u0631\u0647\u0627:
+${newsBlock}
+${focusLine}
+\u067E\u0627\u0633\u062E \u0641\u0627\u0631\u0633\u06CC:`;
+    return { ok: true, input, maxTokens: 900, followups: ["\u062D\u0633\u0627\u0633\u06CC\u062A \u062D\u0627\u0634\u06CC\u0647 \u0631\u0627 \u062A\u0648\u0636\u06CC\u062D \u0628\u062F\u0647", "\u062A\u062D\u0644\u06CC\u0644 \u06CC\u06A9\u067E\u0627\u0631\u0686\u0647\u0654 \u0628\u0627\u0632\u0627\u0631 \u0631\u0627 \u0628\u062F\u0647"] };
+  }
+  if (task === "sensitivity") {
+    const b = body;
+    const raw = Array.isArray(b.rows) ? b.rows : [];
+    const items = [];
+    for (const r of raw) {
+      if (!r || typeof r !== "object") continue;
+      const ro = r;
+      const up = finiteOrNull(ro.up);
+      const down = finiteOrNull(ro.down);
+      const variable = String(ro.variable || "").trim();
+      if (variable && up !== null && down !== null) items.push({ variable: variable.slice(0, 80), up, down });
+    }
+    if (!items.length) return { ok: false, status: 422, error: "\u062C\u062F\u0648\u0644 \u062D\u0633\u0627\u0633\u06CC\u062A \u0628\u0631\u0627\u06CC \u062A\u062D\u0644\u06CC\u0644 \u062F\u0631 \u062F\u0633\u062A\u0631\u0633 \u0646\u06CC\u0633\u062A." };
+    const lines = items.map((x) => `- ${x.variable}: \u0627\u0641\u0632\u0627\u06CC\u0634 \u2190 ${x.up} USD/t | \u06A9\u0627\u0647\u0634 \u2190 ${x.down} USD/t`).join("\n");
+    const input = `${INSIGHT_SYSTEM}
+
+\u0645\u0623\u0645\u0648\u0631\u06CC\u062A: \u062C\u062F\u0648\u0644 \u062D\u0633\u0627\u0633\u06CC\u062A \u062D\u0627\u0634\u06CC\u0647\u0654 \u0630\u0648\u0628 \u0631\u0627 \u062A\u0648\u0636\u06CC\u062D \u0628\u062F\u0647. \u0633\u0627\u062E\u062A\u0627\u0631 \u067E\u0627\u0633\u062E:
+\u06F1) \u06A9\u062F\u0627\u0645 \u0645\u062A\u063A\u06CC\u0631 \u0628\u06CC\u0634\u062A\u0631\u06CC\u0646 \u0627\u062B\u0631 \u0631\u0627 \u0628\u0631 \u062D\u0627\u0634\u06CC\u0647 \u062F\u0627\u0631\u062F \u0648 \u0686\u0642\u062F\u0631 (\u0628\u0631 \u067E\u0627\u06CC\u0647\u0654 \u0627\u0639\u062F\u0627\u062F \u0647\u0645\u06CC\u0646 \u062C\u062F\u0648\u0644)
+\u06F2) \u0686\u0631\u0627 \u0647\u0645\u06CC\u0646 \u0645\u062A\u063A\u06CC\u0631 \u0628\u06CC\u0634\u062A\u0631\u06CC\u0646 \u0627\u062B\u0631 \u0631\u0627 \u062F\u0627\u0631\u062F (\u0627\u0632 \u0633\u0627\u062E\u062A\u0627\u0631 \u0647\u0632\u06CC\u0646\u0647/\u062F\u0631\u0622\u0645\u062F \u0645\u062F\u0644 \u062D\u0627\u0634\u06CC\u0647 \u0648 \u0627\u0639\u062F\u0627\u062F \u062C\u062F\u0648\u0644 \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u06A9\u0646)
+\u06F3) \u0628\u0642\u06CC\u0647\u0654 \u0645\u062A\u063A\u06CC\u0631\u0647\u0627 \u0631\u0627 \u06A9\u0648\u062A\u0627\u0647 \u0645\u0642\u0627\u06CC\u0633\u0647 \u06A9\u0646
+\u06F4) \u06CC\u06A9 \u0646\u06A9\u062A\u0647\u0654 \u06A9\u0648\u062A\u0627\u0647 \u0628\u0631\u0627\u06CC \u067E\u0627\u06CC\u0634
+\u0642\u0648\u0627\u0639\u062F: \u0641\u0642\u0637 \u0627\u0632 \u0627\u0639\u062F\u0627\u062F \u062C\u062F\u0648\u0644 \u0648 \u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u0632\u0646\u062F\u0647\u0654 \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647 \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u06A9\u0646. \u0639\u062F\u062F \u062C\u062F\u06CC\u062F \u0646\u0633\u0627\u0632. \u067E\u0627\u0633\u062E \u0641\u0627\u0631\u0633\u06CC \u0648 \u062D\u062F\u0648\u062F \u06F1\u06F2\u06F0 \u062A\u0627 \u06F1\u06F7\u06F0 \u06A9\u0644\u0645\u0647. \u062A\u0648\u0635\u06CC\u0647\u0654 \u0633\u0631\u0645\u0627\u06CC\u0647\u200C\u06AF\u0630\u0627\u0631\u06CC \u0646\u062F\u0647.
+
+\u062C\u062F\u0648\u0644 \u062D\u0633\u0627\u0633\u06CC\u062A \u062D\u0627\u0634\u06CC\u0647 (USD/t\u061B \u0647\u0631 \u0633\u0637\u0631 \u06CC\u06A9 \u0622\u0632\u0645\u0648\u0646 \u062C\u062F\u0627):
+${lines}
+
+\u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u0654 \u0628\u0627\u0632\u0627\u0631:
+${marketAll || "\u2014"}
+${focusLine}
+\u067E\u0627\u0633\u062E \u0641\u0627\u0631\u0633\u06CC:`;
+    return { ok: true, input, maxTokens: 850, followups: ["\u0631\u0648\u0627\u06CC\u062A \u0622\u0628\u0634\u0627\u0631 \u062D\u0627\u0634\u06CC\u0647 \u0631\u0627 \u0628\u062F\u0647", "\u062A\u062D\u0644\u06CC\u0644 \u06CC\u06A9\u067E\u0627\u0631\u0686\u0647\u0654 \u0628\u0627\u0632\u0627\u0631 \u0631\u0627 \u0628\u062F\u0647"] };
+  }
+  if (task === "scenario") {
+    const b = body;
+    const rawInputs = Array.isArray(b.inputs) ? b.inputs : [];
+    const inputs = [];
+    for (const it of rawInputs) {
+      if (!it || typeof it !== "object") continue;
+      const io = it;
+      const base = finiteOrNull(io.base);
+      const value = finiteOrNull(io.value);
+      const label = String(io.label || "").trim();
+      if (label && base !== null && value !== null) inputs.push({ label: label.slice(0, 60), base, value, unit: String(io.unit || "").slice(0, 20) });
+    }
+    const marginBase = finiteOrNull(b.marginBase);
+    const marginNew = finiteOrNull(b.marginNew);
+    if (!inputs.length || marginNew === null) return { ok: false, status: 422, error: "\u0648\u0631\u0648\u062F\u06CC\u200C\u0647\u0627\u06CC \u0633\u0646\u0627\u0631\u06CC\u0648 \u0646\u0627\u0642\u0635 \u0627\u0633\u062A." };
+    const inputLines = inputs.map((x) => `- ${x.label}: \u067E\u0627\u06CC\u0647 ${x.base}${x.unit ? " " + x.unit : ""} \u2190 \u0633\u0646\u0627\u0631\u06CC\u0648 ${x.value}${x.unit ? " " + x.unit : ""}`).join("\n");
+    const breakdown = String(b.breakdown || "").trim().slice(0, 1200);
+    const sensitivity = String(b.sensitivity || "").trim().slice(0, 1200);
+    const input = `${INSIGHT_SYSTEM}
+
+\u0645\u0623\u0645\u0648\u0631\u06CC\u062A: \u0646\u062A\u06CC\u062C\u0647\u0654 \u0627\u06CC\u0646 \u0633\u0646\u0627\u0631\u06CC\u0648\u06CC \u062A\u0639\u0627\u0645\u0644\u06CC \u0645\u062F\u0644 \u062D\u0627\u0634\u06CC\u0647\u0654 \u0630\u0648\u0628 (F4) \u0631\u0627 \u062A\u0648\u0636\u06CC\u062D \u0628\u062F\u0647. \u0633\u0627\u062E\u062A\u0627\u0631 \u067E\u0627\u0633\u062E:
+\u06F1) \u0645\u0642\u0627\u06CC\u0633\u0647\u0654 \u062D\u0627\u0634\u06CC\u0647\u0654 \u0633\u0646\u0627\u0631\u06CC\u0648 \u0628\u0627 \u067E\u0627\u06CC\u0647 (\u0628\u0631 \u067E\u0627\u06CC\u0647\u0654 \u062F\u0648 \u0639\u062F\u062F \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647)
+\u06F2) \u06A9\u062F\u0627\u0645 \u062A\u063A\u06CC\u06CC\u0631 \u0648\u0631\u0648\u062F\u06CC \u0628\u06CC\u0634\u062A\u0631\u06CC\u0646 \u0627\u062B\u0631 \u0631\u0627 \u062F\u0627\u0634\u062A \u0648 \u0686\u0631\u0627 (\u0628\u0627 \u06A9\u0645\u06A9 \u062C\u062F\u0648\u0644 \u062D\u0633\u0627\u0633\u06CC\u062A \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647)
+\u06F3) \u062A\u0631\u06A9\u06CC\u0628 \u0622\u0628\u0634\u0627\u0631 \u0647\u0632\u06CC\u0646\u0647/\u062F\u0631\u0622\u0645\u062F \u062F\u0631 \u0633\u0646\u0627\u0631\u06CC\u0648 \u0686\u06AF\u0648\u0646\u0647 \u062A\u063A\u06CC\u06CC\u0631 \u06A9\u0631\u062F
+\u06F4) \u06CC\u06A9 \u0646\u06A9\u062A\u0647\u0654 \u06A9\u0648\u062A\u0627\u0647 \u0628\u0631\u0627\u06CC \u067E\u0627\u06CC\u0634
+\u0642\u0648\u0627\u0639\u062F: \u0641\u0642\u0637 \u0627\u0632 \u0627\u0639\u062F\u0627\u062F \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647 \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u06A9\u0646. \u0639\u062F\u062F \u062C\u062F\u06CC\u062F \u0646\u0633\u0627\u0632. \u067E\u0627\u0633\u062E \u0641\u0627\u0631\u0633\u06CC \u0648 \u062D\u062F\u0648\u062F \u06F1\u06F2\u06F0 \u062A\u0627 \u06F1\u06F7\u06F0 \u06A9\u0644\u0645\u0647. \u062A\u0648\u0635\u06CC\u0647\u0654 \u0633\u0631\u0645\u0627\u06CC\u0647\u200C\u06AF\u0630\u0627\u0631\u06CC \u0646\u062F\u0647.
+
+\u0648\u0631\u0648\u062F\u06CC\u200C\u0647\u0627\u06CC \u0633\u0646\u0627\u0631\u06CC\u0648:
+${inputLines}
+
+\u062D\u0627\u0634\u06CC\u0647\u0654 \u067E\u0627\u06CC\u0647 (USD/t): ${marginBase ?? "\u2014"}
+\u062D\u0627\u0634\u06CC\u0647\u0654 \u0633\u0646\u0627\u0631\u06CC\u0648 (USD/t): ${marginNew}
+
+${breakdown ? `\u0622\u0628\u0634\u0627\u0631 \u0647\u0632\u06CC\u0646\u0647/\u062F\u0631\u0622\u0645\u062F \u0633\u0646\u0627\u0631\u06CC\u0648:
+${breakdown}
+
+` : ""}${sensitivity ? `\u062C\u062F\u0648\u0644 \u062D\u0633\u0627\u0633\u06CC\u062A \u0645\u062F\u0644:
+${sensitivity}
+
+` : ""}\u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u0654 \u0628\u0627\u0632\u0627\u0631:
+${marketAll || "\u2014"}
+${focusLine}
+\u067E\u0627\u0633\u062E \u0641\u0627\u0631\u0633\u06CC:`;
+    return { ok: true, input, maxTokens: 850, followups: ["\u0631\u0648\u0627\u06CC\u062A \u0622\u0628\u0634\u0627\u0631 \u062D\u0627\u0634\u06CC\u0647 \u0631\u0627 \u0628\u062F\u0647", "\u062D\u0633\u0627\u0633\u06CC\u062A \u062D\u0627\u0634\u06CC\u0647 \u0631\u0627 \u062A\u0648\u0636\u06CC\u062D \u0628\u062F\u0647"] };
+  }
+  if (task === "brief") {
+    const b = body;
+    const week = String(b.period || "day") === "week";
+    const okRows = rows.filter((r) => String(r.status) === "ok");
+    const offRows = rows.filter((r) => String(r.status) !== "ok");
+    const win = week ? "\u06F7 \u0631\u0648\u0632\u0647 (\u0647\u0641\u062A\u06AF\u06CC)" : "\u06F2\u06F4 \u0633\u0627\u0639\u062A \u06AF\u0630\u0634\u062A\u0647 (\u0631\u0648\u0632\u0627\u0646\u0647)";
+    const input = `${INSIGHT_SYSTEM}
+
+\u0645\u0623\u0645\u0648\u0631\u06CC\u062A: \u06CC\u06A9 \u062E\u0644\u0627\u0635\u0647\u0654 ${week ? "\u0647\u0641\u062A\u06AF\u06CC" : "\u0631\u0648\u0632\u0627\u0646\u0647"}\u0654 \u062E\u0648\u062F\u06A9\u0627\u0631 \u0627\u0632 \u0628\u0627\u0632\u0627\u0631 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u0648 \u0627\u062E\u0628\u0627\u0631 \u0622\u0646 \u0628\u0646\u0648\u06CC\u0633. \u0628\u0627\u0632\u0647\u0654 \u062A\u0645\u0631\u06A9\u0632: ${win}. \u0633\u0627\u062E\u062A\u0627\u0631 \u067E\u0627\u0633\u062E:
+\u06F1) \u0639\u0646\u0648\u0627\u0646 \u06A9\u0648\u062A\u0627\u0647 \u0628\u0627 \u062A\u0627\u0631\u06CC\u062E (\u0641\u0642\u0637 \u062A\u0627\u0631\u06CC\u062E\u200C\u0647\u0627\u06CC \u0645\u0648\u062C\u0648\u062F \u062F\u0631 \u062F\u0627\u062F\u0647)
+\u06F2) \u062A\u0635\u0648\u06CC\u0631 \u06A9\u0644\u06CC \u062F\u0631 \u062F\u0648 \u06CC\u0627 \u0633\u0647 \u062C\u0645\u0644\u0647
+\u06F3) \u06CC\u06A9 \u062C\u062F\u0648\u0644 \u06A9\u0648\u0686\u06A9 Markdown \u0628\u0627 \u0633\u062A\u0648\u0646\u200C\u0647\u0627\u06CC \xAB\u0634\u0627\u062E\u0635 | \u0622\u062E\u0631\u06CC\u0646 \u0645\u0642\u062F\u0627\u0631 | \u062A\u063A\u06CC\u06CC\u0631 ${week ? "\u06F7 \u0631\u0648\u0632\u0647" : "\u06F7 \u0648 \u06F3\u06F0 \u0631\u0648\u0632\u0647"} | \u0645\u0646\u0628\u0639\xBB \u0628\u0631\u0627\u06CC \u0645\u0647\u0645\u200C\u062A\u0631\u06CC\u0646 \u0634\u0627\u062E\u0635\u200C\u0647\u0627 (\u062D\u062F\u0627\u06A9\u062B\u0631 \u06F6 \u0631\u062F\u06CC\u0641)
+\u06F4) \u0645\u0647\u0645\u200C\u062A\u0631\u06CC\u0646 \u062E\u0628\u0631\u0647\u0627 \u0648 \u067E\u06CC\u0627\u0645\u062F \u0622\u0646\u200C\u0647\u0627 \u0628\u0631\u0627\u06CC \u0628\u0627\u0632\u0627\u0631 (\u0641\u0642\u0637 \u0627\u0632 \u0641\u0647\u0631\u0633\u062A \u062E\u0628\u0631\u0647\u0627)
+\u06F5) \u0645\u0648\u0627\u0631\u062F \u0646\u06CC\u0627\u0632\u0645\u0646\u062F \u067E\u0627\u06CC\u0634 \u062F\u0631 ${week ? "\u0647\u0641\u062A\u0647\u0654" : "\u0631\u0648\u0632\u0647\u0627\u06CC"} \u067E\u06CC\u0634 \u0631\u0648
+\u0642\u0648\u0627\u0639\u062F: \u0641\u0642\u0637 \u0627\u0632 \u0627\u0639\u062F\u0627\u062F \u0648 \u062E\u0628\u0631\u0647\u0627\u06CC \u0627\u0631\u0627\u0626\u0647\u200C\u0634\u062F\u0647 \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u06A9\u0646\u061B \u0639\u062F\u062F \u06CC\u0627 \u062E\u0628\u0631 \u062C\u062F\u06CC\u062F \u0646\u0633\u0627\u0632. \u0634\u0627\u062E\u0635\u200C\u0647\u0627\u06CC \u0628\u062F\u0648\u0646 \u062F\u0627\u062F\u0647 \u0631\u0627 \u06A9\u0648\u062A\u0627\u0647 \u0628\u0647\u200C\u0639\u0646\u0648\u0627\u0646 \u0645\u062D\u062F\u0648\u062F\u06CC\u062A \u062F\u0627\u062F\u0647 \u0630\u06A9\u0631 \u06A9\u0646. \u067E\u0627\u0633\u062E \u0641\u0627\u0631\u0633\u06CC \u0628\u0627 \u0639\u0646\u0648\u0627\u0646\u200C\u0647\u0627\u06CC \u0628\u062E\u0634\u200C\u062F\u0627\u0631 \u0648 \u062D\u062F\u0648\u062F \u06F2\u06F0\u06F0 \u062A\u0627 \u06F3\u06F0\u06F0 \u06A9\u0644\u0645\u0647. \u062A\u0648\u0635\u06CC\u0647\u0654 \u0633\u0631\u0645\u0627\u06CC\u0647\u200C\u06AF\u0630\u0627\u0631\u06CC \u0646\u062F\u0647.
+
+\u0632\u0645\u0627\u0646 \u062A\u0648\u0644\u06CC\u062F \u062F\u0627\u062F\u0647: ${ctx.generatedAt || "\u2014"}
+
+\u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u0632\u0646\u062F\u0647\u0654 \u0628\u0627\u0632\u0627\u0631:
+${marketAll || "\u2014"}
+
+\u0634\u0627\u062E\u0635\u200C\u0647\u0627\u06CC \u0628\u062F\u0648\u0646 \u062F\u0627\u062F\u0647\u0654 \u0645\u062A\u0635\u0644: ${offRows.map((r) => String(r.label || r.key || "\u2014")).join("\u060C ") || "\u2014"}
+\u062A\u0639\u062F\u0627\u062F \u0634\u0627\u062E\u0635\u200C\u0647\u0627\u06CC \u0645\u062A\u0635\u0644: ${okRows.length} \u0627\u0632 ${rows.length}
+
+\u0622\u062E\u0631\u06CC\u0646 \u062E\u0628\u0631\u0647\u0627:
+${newsBlock}
+${focusLine}
+\u067E\u0627\u0633\u062E \u0641\u0627\u0631\u0633\u06CC:`;
+    return {
+      ok: true,
+      input,
+      maxTokens: 1300,
+      followups: week ? ["\u062A\u062D\u0644\u06CC\u0644 \u06CC\u06A9\u067E\u0627\u0631\u0686\u0647\u0654 \u0628\u0627\u0632\u0627\u0631 \u0631\u0627 \u0628\u062F\u0647", "\u0631\u06CC\u0633\u06A9\u200C\u0647\u0627\u06CC \u067E\u06CC\u0634\u0631\u0648\u06CC \u0647\u0641\u062A\u0647 \u0686\u06CC\u0633\u062A\u061F"] : ["\u062A\u062D\u0644\u06CC\u0644 \u06CC\u06A9\u067E\u0627\u0631\u0686\u0647\u0654 \u0628\u0627\u0632\u0627\u0631 \u0631\u0627 \u0628\u062F\u0647", "\u0645\u0647\u0645\u200C\u062A\u0631\u06CC\u0646 \u062E\u0628\u0631 \u0627\u0645\u0631\u0648\u0632 \u0686\u06CC\u0633\u062A\u061F"]
+    };
+  }
+  return { ok: false, status: 400, error: "\u0646\u0648\u0639 \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062A\u062D\u0644\u06CC\u0644 \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A." };
+}
+
+// src/insights.ts
+var INST_LABELS = {
+  LME_3M: "\u0641\u06CC\u0648\u0686\u0631\u0632 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u0644\u0646\u062F\u0646 (\u06F3\u0645\u0627\u0647\u0647)",
+  LME_CASH: "\u0642\u06CC\u0645\u062A \u0631\u0648\u0632 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u0644\u0646\u062F\u0646 (\u0646\u0642\u062F\u06CC)",
+  LME_STOCK: "\u062D\u062C\u0645 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u0639\u0631\u0636\u0647\u200C\u0634\u062F\u0647\u0654 \u0631\u0648\u0632 (LME)",
+  SHFE_AO: "\u0641\u06CC\u0648\u0686\u0631\u0632 \u0622\u0644\u0648\u0645\u06CC\u0646\u0627\u06CC \u0634\u0627\u0646\u06AF\u0647\u0627\u06CC",
+  UST10: "\u0628\u0627\u0632\u062F\u0647 \u0627\u0648\u0631\u0627\u0642 \u06F1\u06F0\u0633\u0627\u0644\u0647\u0654 \u0622\u0645\u0631\u06CC\u06A9\u0627",
+  US_FFR: "\u0646\u0631\u062E \u0628\u0647\u0631\u0647\u0654 \u0622\u0645\u0631\u06CC\u06A9\u0627",
+  USDCNY: "\u0646\u0631\u062E \u0627\u0631\u0632 USD/CNY",
+  EURUSD: "\u0646\u0631\u062E \u0627\u0631\u0632 EUR/USD",
+  DXY: "\u0634\u0627\u062E\u0635 \u062F\u0644\u0627\u0631",
+  BRENT: "\u0646\u0641\u062A \u0628\u0631\u0646\u062A"
+};
+function seriesOf(row) {
+  const out = [];
+  if (!Array.isArray(row.series30)) return out;
+  for (const p of row.series30) {
+    if (!Array.isArray(p) || p.length < 2) continue;
+    const d = String(p[0]).slice(0, 10);
+    const v = Number(p[1]);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(d) && Number.isFinite(v)) out.push([d, v]);
+  }
+  return out;
+}
+function dailyReturns(pts) {
+  const out = [];
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1][1];
+    const b = pts[i][1];
+    if (a > 0) out.push([pts[i][0], (b - a) / a]);
+  }
+  return out;
+}
+function corr(a, b) {
+  const mb = new Map(b.map((x) => [x[0], x[1]]));
+  const xs = [];
+  const ys = [];
+  for (const [d, v] of a) {
+    if (mb.has(d)) {
+      xs.push(v);
+      ys.push(mb.get(d));
+    }
+  }
+  const n = xs.length;
+  if (n < 5) return null;
+  const mx = xs.reduce((s, v) => s + v, 0) / n;
+  const my = ys.reduce((s, v) => s + v, 0) / n;
+  let num2 = 0;
+  let dx = 0;
+  let dy = 0;
+  for (let i = 0; i < n; i++) {
+    num2 += (xs[i] - mx) * (ys[i] - my);
+    dx += (xs[i] - mx) ** 2;
+    dy += (ys[i] - my) ** 2;
+  }
+  if (!dx || !dy) return null;
+  return { r: num2 / Math.sqrt(dx * dy), n };
+}
+var fmt = (n, d = 2) => {
+  const v = Number(n);
+  if (!Number.isFinite(v)) return "\u2014";
+  const s = Math.abs(v) >= 1e3 ? v.toFixed(0) : v.toFixed(d);
+  return s;
+};
+function detectAnomalies(rows, snapshot, instruments) {
+  const out = [];
+  const ok = rows.filter(
+    (r) => r && String(r.status) === "ok" && Array.isArray(r.series30) && r.series30.length >= 3
+  );
+  const unique = ok.filter((r) => String(r.key) !== "shfe_ao_offer");
+  const labelOf = (r) => String(r.label || r.key || "\u2014");
+  const jumps = [];
+  for (const r of unique) {
+    const pts = seriesOf(r);
+    if (pts.length < 5) continue;
+    const rets = dailyReturns(pts);
+    const vals = rets.map((x) => x[1]);
+    const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+    const sd = Math.sqrt(vals.reduce((a, b) => a + (b - mean) * (b - mean), 0) / vals.length);
+    const thr = Math.max(2.5, 2.2 * sd);
+    let best = null;
+    for (let i = 1; i < pts.length; i++) {
+      const prev = pts[i - 1][1];
+      const val = pts[i][1];
+      if (!(prev > 0)) continue;
+      const pct = (val - prev) / prev * 100;
+      if (Math.abs(pct) >= thr && (!best || Math.abs(pct) > Math.abs(best.pct))) {
+        best = { date: pts[i][0], pct, prev, val };
+      }
+    }
+    if (!best) continue;
+    const unit = String(r.unit || "");
+    const dir = best.pct >= 0 ? "\u0627\u0641\u0632\u0627\u06CC\u0634" : "\u06A9\u0627\u0647\u0634";
+    const p = Number(best.pct.toFixed(2));
+    jumps.push({
+      id: `jump_${String(r.key)}_${best.date}`,
+      kind: "jump",
+      severity: Math.abs(p) >= 5 ? "high" : "medium",
+      key: String(r.key),
+      date: best.date,
+      label: labelOf(r),
+      title: `\u067E\u0631\u0634 \u0642\u06CC\u0645\u062A: ${labelOf(r)}`,
+      detail: `${dir} \u0631\u0648\u0632\u0627\u0646\u0647\u0654 ${p > 0 ? "+" : ""}${p}\u066A \u062F\u0631 ${best.date} (\u0627\u0632 ${fmt(best.prev)} \u0628\u0647 ${fmt(best.val)} ${unit}). \u0622\u0633\u062A\u0627\u0646\u0647\u0654 \u062A\u0634\u062E\u06CC\u0635 ${thr.toFixed(1)}\u066A (\u0646\u0648\u0633\u0627\u0646 \u0645\u0639\u0645\u0648\u0644 \u0631\u0648\u0632\u0627\u0646\u0647 ${sd.toFixed(2)}\u066A).`,
+      pct: p,
+      value: best.val
+    });
+  }
+  jumps.sort((a, b) => Math.abs(b.pct || 0) - Math.abs(a.pct || 0));
+  out.push(...jumps.slice(0, 3));
+  const retsByKey = /* @__PURE__ */ new Map();
+  for (const r of unique) retsByKey.set(String(r.key), dailyReturns(seriesOf(r)));
+  const keys = Array.from(retsByKey.keys());
+  const breaks = [];
+  for (let i = 0; i < keys.length; i++) {
+    for (let j = i + 1; j < keys.length; j++) {
+      const a = retsByKey.get(keys[i]) || [];
+      const b = retsByKey.get(keys[j]) || [];
+      const full = corr(a, b);
+      if (!full || full.n < 10) continue;
+      const last = corr(a.slice(-10), b.slice(-10));
+      if (!last || last.n < 6) continue;
+      const drop = Math.abs(full.r - last.r);
+      const weakOrFlip = Math.abs(last.r) < 0.3 || full.r * last.r < 0;
+      if (Math.abs(full.r) >= 0.35 && weakOrFlip && drop >= 0.35) {
+        const ra = unique.find((r) => String(r.key) === keys[i]);
+        const rb = unique.find((r) => String(r.key) === keys[j]);
+        breaks.push({ a: ra, b: rb, full: full.r, last: last.r, drop });
+      }
+    }
+  }
+  breaks.sort((x, y) => y.drop - x.drop);
+  for (const b of breaks.slice(0, 2)) {
+    out.push({
+      id: `corr_${String(b.a.key)}_${String(b.b.key)}`,
+      kind: "corr",
+      severity: b.full * b.last < 0 ? "high" : "medium",
+      key: String(b.a.key),
+      key2: String(b.b.key),
+      label: `${labelOf(b.a)} \u2194 ${labelOf(b.b)}`,
+      title: `\u0634\u06A9\u0633\u062A \u0647\u0645\u0628\u0633\u062A\u06AF\u06CC: ${labelOf(b.a)} \u0648 ${labelOf(b.b)}`,
+      detail: `\u0647\u0645\u0628\u0633\u062A\u06AF\u06CC \u0628\u0627\u0632\u062F\u0647 \u0631\u0648\u0632\u0627\u0646\u0647 \u062F\u0631 \u06F3\u06F0 \u0631\u0648\u0632 ${b.full.toFixed(2)} \u0628\u0648\u062F \u0648 \u062F\u0631 \u06F1\u06F0 \u062C\u0644\u0633\u0647\u0654 \u0622\u062E\u0631 \u0628\u0647 ${b.last.toFixed(2)} \u0631\u0633\u06CC\u062F (\u062A\u063A\u06CC\u06CC\u0631 ${b.drop.toFixed(2)}).`
+    });
+  }
+  if (snapshot) {
+    for (const [id, per] of Object.entries(snapshot)) {
+      if (!per || typeof per !== "object") continue;
+      const list = [];
+      for (const [src, q] of Object.entries(per)) {
+        if (!q || typeof q !== "object") continue;
+        const v = Number(q.v);
+        if (!Number.isFinite(v)) continue;
+        const ts = Date.parse(String(q.ts ?? "")) || 0;
+        list.push({ src, v, ts, cad: String(q.cad || "") });
+      }
+      if (list.length < 2) continue;
+      list.sort((x, y) => y.ts - x.ts);
+      const best = list[0];
+      const unit = String(instruments?.[id]?.unit || "");
+      const freq = String(instruments?.[id]?.freq || "");
+      const tol = unit === "%" ? 2 : freq === "rt" || best.cad === "rt" ? 0.6 : 1.5;
+      const divs = [];
+      for (let k = 1; k < list.length; k++) {
+        const q = list[k];
+        if (q.src === best.src) continue;
+        if (best.ts && q.ts && Math.abs(best.ts - q.ts) > 24 * 36e5) continue;
+        if (Math.abs(best.v) < 1e-9) continue;
+        const diffPct = Math.abs(q.v - best.v) / Math.abs(best.v) * 100;
+        if (diffPct > tol) divs.push({ src: q.src, v: q.v, diffPct: Number(diffPct.toFixed(2)) });
+      }
+      if (!divs.length) continue;
+      const row = rows.find((r) => String(r.key) === id || String(r.key) === id.toLowerCase());
+      const label = row ? labelOf(row) : INST_LABELS[id] || id;
+      divs.sort((x, y) => y.diffPct - x.diffPct);
+      out.push({
+        id: `div_${id}`,
+        kind: "div",
+        severity: "medium",
+        key: id,
+        label,
+        title: `\u0648\u0627\u06AF\u0631\u0627\u06CC\u06CC \u0628\u06CC\u0646 \u0645\u0646\u0627\u0628\u0639 (DIV): ${label}`,
+        detail: `\u0645\u0646\u0628\u0639 \u0645\u0631\u062C\u0639 ${best.src} \u0645\u0642\u062F\u0627\u0631 ${fmt(best.v)} \u0631\u0627 \u06AF\u0632\u0627\u0631\u0634 \u06A9\u0631\u062F\u0647\u061B ${divs.map((d) => `${d.src}: ${fmt(d.v)} (\u0627\u062E\u062A\u0644\u0627\u0641 ${d.diffPct}\u066A)`).join("\u060C ")}. \u0622\u0633\u062A\u0627\u0646\u0647\u0654 \u0648\u0627\u06AF\u0631\u0627\u06CC\u06CC ${tol}\u066A \u0627\u0633\u062A.`,
+        value: best.v,
+        sources: [{ src: best.src, v: best.v, diffPct: 0 }, ...divs]
+      });
+    }
+  }
+  return out;
+}
+
 // sites/app.ts
+async function aiTest(env, prompt) {
+  const out = await jarvisRespond(env, prompt, 200);
+  if (!out.ok) {
+    return { status: out.status, body: { ok: false, model: out.model, provider: out.provider, status: out.status, error: out.error } };
+  }
+  return { status: 200, body: { ok: true, model: out.model, provider: out.provider, reply: out.reply } };
+}
+function aiNewsContext() {
+  const items = getHub().store.news(40);
+  return formatNewsList(items, 25);
+}
+function instrumentExplainRow(id) {
+  const hub = getHub();
+  const insts = hub.instruments;
+  const inst = insts[id];
+  if (!inst) return null;
+  const snap = hub.snapshot();
+  const q = bestQuote(snap, id);
+  const pts = hub.store.history(id, 40);
+  const dayAgo = (n) => new Date(Date.now() - n * 864e5).toISOString().slice(0, 10);
+  const t7 = dayAgo(7);
+  const t30 = dayAgo(30);
+  const changeOf = (target) => {
+    if (pts.length < 2) return { pct: null, delta: null };
+    const last = pts[pts.length - 1][1];
+    let base = pts[0][1];
+    for (const p of pts) {
+      if (p[0] <= target) base = p[1];
+    }
+    if (!(base > 0)) return { pct: null, delta: null };
+    return {
+      pct: Number(((last - base) / base * 100).toFixed(2)),
+      delta: Number((last - base).toFixed(3))
+    };
+  };
+  const lastPoint = pts.length > 0 ? pts[pts.length - 1] : null;
+  const latest = q?.v ?? (lastPoint ? lastPoint[1] : null);
+  const c7 = changeOf(t7);
+  const c30 = changeOf(t30);
+  return {
+    key: id,
+    id,
+    label: inst.label || id,
+    sub: "\u0645\u0627\u0646\u06CC\u062A\u0648\u0631 \u0628\u0627\u0632\u0627\u0631",
+    unit: inst.unit || "",
+    status: latest === null ? "off" : "ok",
+    note: latest === null ? "\u062F\u0627\u062F\u0647\u200C\u0627\u06CC \u0628\u0631\u0627\u06CC \u0627\u06CC\u0646 \u0634\u0627\u062E\u0635 \u062B\u0628\u062A \u0646\u0634\u062F\u0647 \u0627\u0633\u062A" : "",
+    latest,
+    src: q?.src ?? (lastPoint ? lastPoint[2] : null),
+    asOf: q?.ts ?? (lastPoint ? lastPoint[0] : null),
+    bid: q?.bid ?? null,
+    ask: q?.ask ?? null,
+    change7: c7.pct,
+    change30: c30.pct,
+    delta7: c7.delta,
+    delta30: c30.delta,
+    series7: pts.filter((p) => p[0] >= t7).map((p) => [p[0], p[1]]),
+    series30: pts.map((p) => [p[0], p[1]]),
+    extra: null
+  };
+}
+async function aiPrepare(env, body) {
+  await refresh(env);
+  const f = focusPayload();
+  const rows = f.rows || [];
+  const market = formatMarketRows(rows, f.generatedAt);
+  const news = aiNewsContext();
+  const rawTask = String(body.task || "chat").toLowerCase();
+  if (rawTask === "explain") {
+    let row;
+    if (body.key) row = rows.find((r) => String(r.key) === String(body.key));
+    if (!row && body.id) row = instrumentExplainRow(String(body.id)) || void 0;
+    if (!row) return { status: 404, error: "\u0634\u0627\u062E\u0635 \u0627\u0646\u062A\u062E\u0627\u0628\u200C\u0634\u062F\u0647 \u062F\u0631 \u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u0632\u0646\u062F\u0647\u0654 \u062A\u0631\u0645\u06CC\u0646\u0627\u0644 \u067E\u06CC\u062F\u0627 \u0646\u0634\u062F." };
+    if (String(row.status) !== "ok") return { status: 422, error: "\u0628\u0631\u0627\u06CC \u0627\u06CC\u0646 \u0634\u0627\u062E\u0635 \u062F\u0627\u062F\u0647\u0654 \u0632\u0646\u062F\u0647\u200C\u0627\u06CC \u0645\u0648\u062C\u0648\u062F \u0646\u06CC\u0633\u062A." };
+    const ex = buildExplainInput(body, row, rows, f.generatedAt, market, news);
+    if (!ex.ok || !ex.input) return { status: ex.status || 422, error: ex.error || "\u0633\u0627\u062E\u062A \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062A\u0648\u0636\u06CC\u062D \u0646\u0627\u0645\u0648\u0641\u0642 \u0628\u0648\u062F." };
+    return { status: 200, input: ex.input, maxTokens: 900, followups: ex.followups || [] };
+  }
+  if (INSIGHT_TASKS.includes(rawTask)) {
+    const ctx = { rows, generatedAt: f.generatedAt, market, news, anomalies: anomaliesPayload().anomalies };
+    const ins = buildInsightInput(body, ctx);
+    if (!ins.ok || !ins.input) return { status: ins.status || 422, error: ins.error || "\u0633\u0627\u062E\u062A \u062F\u0631\u062E\u0648\u0627\u0633\u062A \u062A\u062D\u0644\u06CC\u0644 \u0646\u0627\u0645\u0648\u0641\u0642 \u0628\u0648\u062F." };
+    return { status: 200, input: ins.input, maxTokens: ins.maxTokens || 1e3, followups: ins.followups || [] };
+  }
+  const { input, maxTokens, task } = buildAiInput(body, { market, news });
+  return { status: 200, input, maxTokens, followups: suggestFollowups(task) };
+}
+function aiErrorBody(env, status, error) {
+  return { ok: false, model: AI_MODEL, provider: aiTarget(env).base, status, error };
+}
+async function aiVizChat(env, body, task) {
+  await refresh(env);
+  const f = focusPayload();
+  const rows = f.rows || [];
+  const news = aiNewsContext();
+  const built = task === "chart" ? buildChartInput(body, rows, f.generatedAt) : buildMindmapInput(body, rows, f.generatedAt, news);
+  const out = await jarvisRespond(env, built.input, built.maxTokens);
+  if (!out.ok) {
+    return { status: out.status, body: { ok: false, model: out.model, provider: out.provider, status: out.status, error: out.error } };
+  }
+  if (task === "chart") {
+    const parsed2 = parseChartReply(out.reply || "", rows, f.generatedAt);
+    if (parsed2.ok) {
+      return { status: 200, body: { ok: true, model: out.model, provider: out.provider, chart: parsed2.chart } };
+    }
+    const fb = fallbackChart(rows);
+    if (!fb) {
+      return {
+        status: 422,
+        body: { ok: false, model: out.model, provider: out.provider, status: 422, error: "\u062F\u0627\u062F\u0647\u0654 \u06A9\u0627\u0641\u06CC \u0628\u0631\u0627\u06CC \u0633\u0627\u062E\u062A \u0646\u0645\u0648\u062F\u0627\u0631 \u0627\u0632 \u0634\u0627\u062E\u0635\u200C\u0647\u0627\u06CC \u0645\u062A\u0635\u0644 \u0646\u06CC\u0633\u062A." }
+      };
+    }
+    return { status: 200, body: { ok: true, model: out.model, provider: out.provider, chart: fb, fallback: true, fallbackReason: parsed2.error } };
+  }
+  const parsed = parseMindmapReply(out.reply || "", rows, f.generatedAt);
+  if (parsed.ok) {
+    return { status: 200, body: { ok: true, model: out.model, provider: out.provider, mindmap: parsed.mindmap } };
+  }
+  return { status: 200, body: { ok: true, model: out.model, provider: out.provider, mindmap: fallbackMindmap(rows), fallback: true, fallbackReason: parsed.error } };
+}
+async function aiVizSummary(env, body) {
+  await refresh(env);
+  const f = focusPayload();
+  const rows = f.rows || [];
+  const news = aiNewsContext();
+  const req = { ...body, prompt: "" };
+  const chartBuilt = buildChartInput(req, rows, f.generatedAt);
+  const mapBuilt = buildMindmapInput(req, rows, f.generatedAt, news);
+  const [cOut, mOut] = await Promise.all([
+    jarvisRespond(env, chartBuilt.input, chartBuilt.maxTokens),
+    jarvisRespond(env, mapBuilt.input, mapBuilt.maxTokens)
+  ]);
+  if (!cOut.ok && !mOut.ok) {
+    return {
+      status: cOut.status || 502,
+      body: { ok: false, model: cOut.model || AI_MODEL, provider: cOut.provider || aiTarget(env).base, status: cOut.status, error: cOut.error || "AI request failed" }
+    };
+  }
+  let chart = null;
+  let chartFallback = false;
+  if (cOut.ok) {
+    const pc = parseChartReply(cOut.reply || "", rows, f.generatedAt);
+    if (pc.ok) chart = pc.chart;
+  }
+  if (!chart) {
+    chart = fallbackChart(rows);
+    chartFallback = true;
+  }
+  if (!chart) {
+    return { status: 422, body: { ok: false, model: cOut.model || AI_MODEL, provider: aiTarget(env).base, status: 422, error: "\u062F\u0627\u062F\u0647\u0654 \u06A9\u0627\u0641\u06CC \u0628\u0631\u0627\u06CC \u0633\u0627\u062E\u062A \u0646\u0645\u0648\u062F\u0627\u0631 \u0627\u0632 \u0634\u0627\u062E\u0635\u200C\u0647\u0627\u06CC \u0645\u062A\u0635\u0644 \u0646\u06CC\u0633\u062A." } };
+  }
+  let mindmap = null;
+  let mapFallback = false;
+  if (mOut.ok) {
+    const pm = parseMindmapReply(mOut.reply || "", rows, f.generatedAt);
+    if (pm.ok) mindmap = pm.mindmap;
+  }
+  if (!mindmap) {
+    mindmap = fallbackMindmap(rows);
+    mapFallback = true;
+  }
+  const model = (cOut.ok ? cOut.model : mOut.model) || AI_MODEL;
+  const provider = (cOut.ok ? cOut.provider : mOut.provider) || aiTarget(env).base;
+  return {
+    status: 200,
+    body: { ok: true, model, provider, chart, mindmap, fallback: chartFallback || mapFallback, fallbackChart: chartFallback, fallbackMindmap: mapFallback }
+  };
+}
+async function aiChat(env, body) {
+  const rawTask = String(body.task || "chat").toLowerCase();
+  if (rawTask === "chart" || rawTask === "mindmap") {
+    const viz = await aiVizChat(env, body, rawTask);
+    return { status: viz.status, body: viz.body };
+  }
+  if (rawTask === "summary") {
+    const sum = await aiVizSummary(env, body);
+    return { status: sum.status, body: sum.body };
+  }
+  const prep = await aiPrepare(env, body);
+  if (prep.status !== 200 || !prep.input) {
+    return { status: prep.status, body: aiErrorBody(env, prep.status, prep.error || "AI request failed") };
+  }
+  const input = prep.input;
+  const maxTokens = prep.maxTokens || 1e3;
+  const followups = prep.followups || [];
+  if (body.stream) {
+    const enc = new TextEncoder();
+    const stream = new ReadableStream({
+      async start(controller) {
+        const send = (event, data) => {
+          try {
+            controller.enqueue(enc.encode(`event: ${event}
+data: ${JSON.stringify(data)}
+
+`));
+          } catch {
+          }
+        };
+        try {
+          const out2 = await jarvisRespondStream(env, input, maxTokens, (d) => send("delta", { text: d }));
+          if (out2.ok) send("done", { ok: true, model: out2.model, provider: out2.provider, reply: out2.reply, followups });
+          else send("error", { ok: false, model: out2.model, provider: out2.provider, status: out2.status, error: out2.error || "AI request failed" });
+        } catch (e) {
+          send("error", {
+            ok: false,
+            model: AI_MODEL,
+            provider: aiTarget(env).base,
+            status: 502,
+            error: e instanceof Error ? e.message : String(e)
+          });
+        } finally {
+          try {
+            controller.close();
+          } catch {
+          }
+        }
+      }
+    });
+    return {
+      status: 200,
+      stream: new Response(stream, {
+        status: 200,
+        headers: {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-store",
+          "x-accel-buffering": "no",
+          ...CORS
+        }
+      })
+    };
+  }
+  const out = await jarvisRespond(env, input, maxTokens);
+  const payload = out.ok ? { ok: true, model: out.model, provider: out.provider, reply: out.reply, followups } : { ok: false, model: out.model, provider: out.provider, status: out.status, error: out.error };
+  return { status: out.ok ? 200 : out.status, body: payload };
+}
 var CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
@@ -2903,7 +4383,7 @@ function focusPayload() {
       delta: Number((last - base).toFixed(3))
     };
   };
-  const seriesOf = (ids) => {
+  const seriesOf2 = (ids) => {
     for (const id of ids) {
       const pts = hub.store.history(id, 40);
       if (pts.length > 0) return { id, pts };
@@ -2931,7 +4411,7 @@ function focusPayload() {
         points: 0
       };
     }
-    const { id, pts } = seriesOf(def.ids);
+    const { id, pts } = seriesOf2(def.ids);
     const q = bestQuote(snap, id);
     const lastPoint = pts.length > 0 ? pts[pts.length - 1] : null;
     const latest = q?.v ?? (lastPoint ? lastPoint[1] : null);
@@ -2940,7 +4420,7 @@ function focusPayload() {
     const c30 = changeOf(pts, t30);
     let extra = null;
     if (def.extraIds && def.extraIds.length > 0) {
-      const ex = seriesOf(def.extraIds);
+      const ex = seriesOf2(def.extraIds);
       const exq = bestQuote(snap, ex.id);
       const exLast = ex.pts.length > 0 ? ex.pts[ex.pts.length - 1] : null;
       const e7 = changeOf(ex.pts, t7);
@@ -2990,6 +4470,16 @@ function focusPayload() {
     rows,
     ranking,
     sources: statusMap()
+  };
+}
+function anomaliesPayload() {
+  const hub = getHub();
+  const f = focusPayload();
+  const snap = hub.snapshot();
+  const insts = hub.instruments;
+  return {
+    generatedAt: f.generatedAt,
+    anomalies: detectAnomalies(f.rows, snap, insts)
   };
 }
 function exportCsv(idsParam) {
@@ -3087,6 +4577,21 @@ var app_default = {
         if (route === "focus") {
           await refresh(env);
           return json(focusPayload());
+        }
+        if (route === "anomalies") {
+          await refresh(env);
+          return json(anomaliesPayload());
+        }
+        if (route === "ai/test") {
+          const prompt = String(url.searchParams.get("prompt") || "Reply with exactly: OK").slice(0, 500);
+          const out = await aiTest(env, prompt);
+          return json(out.body, out.status);
+        }
+        if (route === "ai/chat" && request.method === "POST") {
+          const body = await request.json().catch(() => ({}));
+          const out = await aiChat(env, body);
+          if (out.stream) return out.stream;
+          return json(out.body, out.status);
         }
         if (route === "fx/correlation") {
           await refresh(env);
