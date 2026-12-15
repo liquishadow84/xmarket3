@@ -259,11 +259,7 @@ mark{background:#ff9f1c44;color:inherit;padding:0 2px;border-radius:2px}
 </div>
 <article class="panel t-panel" id="mcRechartsPanel" style="margin:12px 0"><div id="mcRechartsRoot"></div></article>
 <article class="panel t-panel" id="mcFxCorrelationPanel" style="margin:12px 0"><div id="mcFxRechartsRoot"></div></article>
-<div class="lv-grid3">
-<article class="panel t-panel"><div class="t-head"><b>SIG ⟩ سیگنال زندهٔ رجیستر</b><span id="sigCount" class="t-badge"></span></div><div class="t-scroll short" id="sigList"></div></article>
-<article class="panel t-panel"><div class="t-head"><b>ALRT ⟩ آخرین هشدارها</b><div class="t-tools"><button id="ackAll">تأیید همه</button><button data-go="alerts">قواعد</button></div></div><div class="t-scroll short" id="alertMini"></div></article>
-<article class="panel t-panel"><div class="t-head"><b>DQ ⟩ سلامت و تازگی داده</b><button data-go="conn">اتصالات</button></div><div id="dqMini" class="t-scroll short"></div></article>
-</div>
+
 </section>
 <section id="margin" class="pane" hidden>
 <article class="panel t-panel"><div class="t-head"><b>MRG ⟩ حاشیهٔ زندهٔ ذوب (فرمول F4، ورودی‌های قابل اتصال)</b><div class="t-tools"><button id="mgReset">بازگرداندن مفروضات نمونهٔ F4</button></div></div>
@@ -1680,8 +1676,9 @@ document.addEventListener('DOMContentLoaded', function () {
   function renderSignals() {
     const res = window.ALX_SIGNALS || evalSignals(), order = {red:0, yellow:1, info:2, ok:3, na:4};
     const s = res.slice().sort((a, b) => order[a.level] - order[b.level]);
-    $('sigCount').textContent = `R${s.filter(x => x.level === 'red').length} Y${s.filter(x => x.level === 'yellow').length} / ${s.length}`;
-    $('sigList').innerHTML = `<table class="t-table"><thead><tr><th>شناسه</th><th>شاخص</th><th>مقدار</th><th>قاعده / وضعیت</th><th>داده</th></tr></thead><tbody>${s.map(e => { const m = M[e.rule.inst]; return `<tr data-inst="${e.rule.inst}" class="sym"><td><i class="lvl lvl-${e.level}"></i><b style="display:inline">${H(e.rule.reg)}</b></td><td>${H(m.label)}</td><td class="num">${f(e.v, m.dp)}</td><td><small>${H(e.text)}${e.level !== 'ok' && e.level !== 'na' && e.rule.txt ? ' · ' + H(e.rule.txt) : ''}</small></td><td><span class="st st-${e.st.code}">${e.st.code}</span></td></tr>`; }).join('')}</tbody></table><p class="t-note">چراغ روی دادهٔ «SNAP» یا «STALE» فقط وضعیت آخرین مقدار معلوم است، نه پایش زنده. هشدار خودکار فقط برای دادهٔ تازهٔ اتصال‌ها صادر می‌شود.</p>`;
+    const sc = $('sigCount'), sl = $('sigList');
+    if (sc) sc.textContent = `R${s.filter(x => x.level === 'red').length} Y${s.filter(x => x.level === 'yellow').length} / ${s.length}`;
+    if (sl) sl.innerHTML = `<table class="t-table"><thead><tr><th>شناسه</th><th>شاخص</th><th>مقدار</th><th>قاعده / وضعیت</th><th>داده</th></tr></thead><tbody>${s.map(e => { const m = M[e.rule.inst]; return `<tr data-inst="${e.rule.inst}" class="sym"><td><i class="lvl lvl-${e.level}"></i><b style="display:inline">${H(e.rule.reg)}</b></td><td>${H(m.label)}</td><td class="num">${f(e.v, m.dp)}</td><td><small>${H(e.text)}${e.level !== 'ok' && e.level !== 'na' && e.rule.txt ? ' · ' + H(e.rule.txt) : ''}</small></td><td><span class="st st-${e.st.code}">${e.st.code}</span></td></tr>`; }).join('')}</tbody></table><p class="t-note">چراغ روی دادهٔ «SNAP» یا «STALE» فقط وضعیت آخرین مقدار معلوم است، نه پایش زنده. هشدار خودکار فقط برای دادهٔ تازهٔ اتصال‌ها صادر می‌شود.</p>`;
   }
   function augmentRegister() {
     try {
@@ -1869,9 +1866,10 @@ document.addEventListener('DOMContentLoaded', function () {
     $('bbgMap').innerHTML = `<table class="t-table"><thead><tr><th>شناسه</th><th>شاخص</th><th>نماد بلومبرگ</th><th>فیلد</th><th>اعتبار</th></tr></thead><tbody>${A.CATALOG.map(x => `<tr><td class="num">${x.id}</td><td>${H(x.label)}</td><td><input class="ltr" style="width:170px;font:11.5px var(--mono)" data-bbg="${x.id}" value="${H(x.bbg.t)}" placeholder="—"></td><td class="num">${H(x.bbg.f || '')}</td><td>${x.bbg.v ? '<span class="pill-ok">تأیید LME</span>' : x.bbg.user ? 'کاربر' : '<small>تأیید شود</small>'}</td></tr>`).join('')}</tbody></table>`;
   }
   function renderDQ() {
+    const el = $('dqMini'); if (!el) return;
     const ids = A.CATALOG.map(x => x.id), cnt = {}; ids.forEach(id => { const c = S.status(id).code; cnt[c] = (cnt[c] || 0) + 1; });
     const divs = ids.filter(id => (S.q[id] || {}).div && S.q[id].div.length), q = ids.filter(id => (S.q[id] || {}).pending), mis = A.DERIVED.filter(d => (S.q[d.id] || {}).misaligned).map(d => d.id);
-    $('dqMini').innerHTML = `<div class="t-body">${Object.entries(cnt).map(([k, v]) => `<span class="st st-${k}">${k}</span> ${v} &nbsp;`).join('')}<div class="space">${divs.length ? '<b>اختلاف منابع:</b> ' + divs.map(id => `<span class="sym" data-inst="${id}">${H(M[id].short)}</span>`).join('، ') : 'اختلاف منبع فعال نیست.'}</div><div>${q.length ? '<b>قرنطینه:</b> ' + q.map(id => H(M[id].short)).join('، ') : ''}</div><div>${mis.length ? '<b>شاخص محاسباتی ناهم‌تاریخ:</b> ' + mis.map(id => `<span class="sym" data-inst="${id}">${H(M[id].short)}</span>`).join('، ') : ''}</div><div class="space">${S.log.slice(0, 6).map(l => `<div class="t-note">${new Date(l.t).toLocaleTimeString('en-GB')} · ${H(l.id || '')} ${H(l.msg)}</div>`).join('')}</div></div>`;
+    el.innerHTML = `<div class="t-body">${Object.entries(cnt).map(([k, v]) => `<span class="st st-${k}">${k}</span> ${v} &nbsp;`).join('')}<div class="space">${divs.length ? '<b>اختلاف منابع:</b> ' + divs.map(id => `<span class="sym" data-inst="${id}">${H(M[id].short)}</span>`).join('، ') : 'اختلاف منبع فعال نیست.'}</div><div>${q.length ? '<b>قرنطینه:</b> ' + q.map(id => H(M[id].short)).join('، ') : ''}</div><div>${mis.length ? '<b>شاخص محاسباتی ناهم‌تاریخ:</b> ' + mis.map(id => `<span class="sym" data-inst="${id}">${H(M[id].short)}</span>`).join('، ') : ''}</div><div class="space">${S.log.slice(0, 6).map(l => `<div class="t-note">${new Date(l.t).toLocaleTimeString('en-GB')} · ${H(l.id || '')} ${H(l.msg)}</div>`).join('')}</div></div>`;
   }
   function renderDQLog() { $('dqLog').innerHTML = `<table class="t-table"><tbody>${S.log.map(l => `<tr><td class="num">${new Date(l.t).toLocaleString('en-GB')}</td><td><span class="st st-${l.level === 'err' ? 'STALE' : l.level === 'warn' ? 'MIS' : 'EOD'}">${H(l.level)}</span></td><td class="num">${H(l.id || '')}</td><td>${H(l.msg)}</td></tr>`).join('') || '<tr><td>رویدادی ثبت نشده است.</td></tr>'}</tbody></table>`; }
 
@@ -1951,7 +1949,7 @@ document.addEventListener('DOMContentLoaded', function () {
     $('gpAlert').onclick = () => { goTab('alerts'); $('alInst').value = CFG.gp; const v = S.value(CFG.gp); if (Number.isFinite(v)) $('alX').value = +v.toFixed(M[CFG.gp].dp); $('alX').focus(); };
     $('instDlgX').onclick = () => $('instDlg').close();
     const ackAll = () => { ALOG.forEach(a => { a.ack = true; }); LS.set('alx.alog.v2', ALOG); renderAlertMini(); renderAlertLog(); renderLights(); };
-    $('ackAll').onclick = ackAll; $('alAck').onclick = ackAll;
+    const _ackAll = $('ackAll'); if (_ackAll) _ackAll.onclick = ackAll; $('alAck').onclick = ackAll;
     $('alClear').onclick = () => { if (confirm('دفتر هشدار پاک شود؟')) { ALOG = []; LS.set('alx.alog.v2', ALOG); renderAlertLog(); renderAlertMini(); renderLights(); } };
     $('alCsv').onclick = () => download('alx-alerts.csv', 'time,severity,instrument,title,message,source,ack\n' + ALOG.map(a => [new Date(a.t).toISOString(), a.sev, a.inst || '', a.title, a.msg, a.src || '', String(a.ack)].map(csvCell).join(',')).join('\n'), 'text/csv');
     $('alAdd').onclick = () => { const raw = $('alX').value, x = +raw; if (raw === '' || !Number.isFinite(x)) { toast2('مقدار آستانه را وارد کنید.'); return; } addRule({inst:$('alInst').value, op:$('alOp').value, x, sev:$('alSev').value, note:$('alNote').value}); };
